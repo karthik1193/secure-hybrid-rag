@@ -11,6 +11,12 @@ services:
       - '5433:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
-
+  ollama:
+    image: 'ollama/ollama:0.40.19'   # pin a real tag from Docker Hub, not latest
+    ports:
+      - '11434:11434'
+    volumes:
+      - ollama_models:/root/.ollama  # so the model isn't re-downloaded every restart
 volumes:
   pgdata:
+  ollama_models:
