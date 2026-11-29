@@ -25,6 +25,12 @@ documents:
   - file: qa-release-test-plan.pdf
     department: qa
     clearance_level: 1
+  # PII test document: fake SSNs, emails and phones that the redactor must remove.
+  # Also contains known regex gaps on purpose (names, a test card number,
+  # an SSN without dashes) to motivate Presidio / Luhn checks later.
+  - file: hr-employee-records.pdf
+    department: hr
+    clearance_level: 2
   # Mixed document: each section has its own level (see headings).
   # Tag the whole file at its highest level (3) for now; per-section
   # overrides are the stretch goal.
