@@ -5,6 +5,12 @@ spring:
     open-in-view: false
     hibernate:
       ddl-auto: validate
+  ai:
+    ollama:
+      base-url: http://localhost:11434
+      embedding:
+        options:
+          model: nomic-embed-text   # 768 dims, must match vector(768) in V3
 
 management:
   endpoint:
