@@ -40,6 +40,7 @@ public class ChunkEntity {
 
     @JdbcTypeCode(SqlTypes.VECTOR)
     @Array(length = 768)
+    @Column(nullable = false)
     private float[] embedding;
 
     public ChunkEntity(UUID documentId, int chunkIndex, String content, String department, short clearanceLevel, float[] embedding) {
