@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.springframework.ai.document.Document;
+import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.reader.pdf.PagePdfDocumentReader;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.core.io.Resource;
@@ -29,11 +30,13 @@ public class IngestionService {
 	private final ChunkRepository chunkRepository;
 	private final TokenTextSplitter splitter = TokenTextSplitter.builder().withChunkSize(500).build();
 	private final PiiRedactor piiRedactor;
+	private final EmbeddingModel embeddingModel;
 
-	public IngestionService(DocumentRepository documentRepository, ChunkRepository chunkRepository, PiiRedactor piiRedactor) {
+	public IngestionService(DocumentRepository documentRepository, ChunkRepository chunkRepository, PiiRedactor piiRedactor, EmbeddingModel embeddingModel) {
 		this.documentRepository = documentRepository;
 		this.chunkRepository = chunkRepository;
 		this.piiRedactor = piiRedactor;
+		this.embeddingModel = embeddingModel;
 	}
 
 	@Transactional
@@ -57,17 +60,24 @@ public class IngestionService {
 					"No extractable text in " + fileName);
 		}
 
+		List<String> textsToEmbed = chunks.stream()
+				.map(chunk -> "search_document: " + chunk.getText())
+				.toList();
+		long embedStart = System.nanoTime();
+		List<float[]> vectors =  embeddingModel.embed(textsToEmbed);
+		long embeddingMs = (System.nanoTime() - embedStart) / 1_000_000;
+
 		DocumentEntity docEntity = documentRepository.save(new DocumentEntity(title, fileName));
 
 		List<ChunkEntity> chunkEntities = new ArrayList<>();
 		for (int i = 0; i < chunks.size(); i++) {
-			chunkEntities.add(new ChunkEntity(docEntity.getId(), i, chunks.get(i).getText(), department, clearanceLevel));
+			chunkEntities.add(new ChunkEntity(docEntity.getId(), i, chunks.get(i).getText(), department, clearanceLevel, vectors.get(i)));
 		}
 		chunkRepository.saveAll(chunkEntities);
 
 		long durationMs = (System.nanoTime() - start) / 1_000_000;
-		log.info("Ingested document id={} file={} department={} clearanceLevel={} pages={} chunks={} durationMs={}",
-				docEntity.getId(), fileName, department, clearanceLevel, pages.size(), chunkEntities.size(), durationMs);
+		log.info("Ingested document id={} file={} department={} clearanceLevel={} pages={} chunks={} embeddingMs={} durationMs={}",
+				docEntity.getId(), fileName, department, clearanceLevel, pages.size(), chunkEntities.size(), embeddingMs, durationMs);
 
 		return new IngestionResult(docEntity.getId(), chunkEntities.size());
 	}

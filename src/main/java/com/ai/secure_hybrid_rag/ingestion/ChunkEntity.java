@@ -2,6 +2,9 @@ package com.ai.secure_hybrid_rag.ingestion;
 
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.Array;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.time.OffsetDateTime;
 import java.util.UUID;
@@ -35,11 +38,16 @@ public class ChunkEntity {
     @Column(name = "created_at", insertable = false, updatable = false)
     private OffsetDateTime createdAt;
 
-    public ChunkEntity(UUID documentId, int chunkIndex, String content, String department, short clearanceLevel) {
+    @JdbcTypeCode(SqlTypes.VECTOR)
+    @Array(length = 768)
+    private float[] embedding;
+
+    public ChunkEntity(UUID documentId, int chunkIndex, String content, String department, short clearanceLevel, float[] embedding) {
         this.documentId = documentId;
         this.chunkIndex = chunkIndex;
         this.content = content;
         this.department = department;
         this.clearanceLevel = clearanceLevel;
+        this.embedding = embedding;
     }
 }
