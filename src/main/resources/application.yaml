@@ -5,8 +5,21 @@ spring:
     open-in-view: false
     hibernate:
       ddl-auto: validate
+  ai:
+    ollama:
+      base-url: http://localhost:11434
+      embedding:
+        options:
+          model: nomic-embed-text   # 768 dims, must match vector(768) in V3
 
 management:
   endpoint:
     health:
       show-details: always
+
+logging:
+  structured:
+    format:
+      console: ecs
+  level:
+    org.springframework.ai.reader.pdf: WARN
