@@ -23,3 +23,10 @@ logging:
       console: ecs
   level:
     org.springframework.ai.reader.pdf: WARN
+
+rag:
+  rerank:
+    # true = TeiReranker (start the "reranker" compose service), false = keep RRF order.
+    enabled: false
+    url: http://localhost:8081
+    timeout: 5s

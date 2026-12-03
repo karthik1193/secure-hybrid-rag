@@ -3,8 +3,13 @@ package com.ai.secure_hybrid_rag.search;
 import java.util.UUID;
 
 /**
- * One search result: a chunk plus how close it is to the query.
- * similarity = 1 - cosine distance, so 1.0 is identical and higher is better.
+ * One search result.
+ * <ul>
+ *   <li>score: mode-specific. VECTOR = cosine similarity (1 - distance), KEYWORD = ts_rank_cd,
+ *       HYBRID = RRF score. Only compare scores within one mode.</li>
+ *   <li>vectorRank / keywordRank: 1-based position in each list, or null if the chunk was not in it.
+ *       Lets you see why a hybrid result ranked where it did.</li>
+ * </ul>
  */
 public record SearchHit(
         UUID chunkId,
@@ -13,6 +18,12 @@ public record SearchHit(
         String content,
         String department,
         short clearanceLevel,
-        double similarity
+        double score,
+        Integer vectorRank,
+        Integer keywordRank
 ) {
+    SearchHit withRanks(double newScore, Integer newVectorRank, Integer newKeywordRank) {
+        return new SearchHit(chunkId, title, chunkIndex, content, department, clearanceLevel,
+                newScore, newVectorRank, newKeywordRank);
+    }
 }
