@@ -10,10 +10,11 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.ai.secure_hybrid_rag.search.SearchHit;
+import com.ai.secure_hybrid_rag.search.SearchMode;
 import com.ai.secure_hybrid_rag.search.SearchService;
 
 /**
- * Semantic (vector) search over chunks. Thin on purpose: validate, then delegate.
+ * Search over chunks: vector, keyword or hybrid (default). Thin on purpose: validate, then delegate.
  * No department/clearance filtering yet: every caller sees every chunk until phase 5 (RLS).
  */
 @RestController
@@ -32,7 +33,8 @@ public class SearchController {
 	@GetMapping
 	public List<SearchHit> search(
 			@RequestParam String q,
-			@RequestParam(defaultValue = "5") int k) {
+			@RequestParam(defaultValue = "5") int k,
+			@RequestParam(defaultValue = "hybrid") String mode) {
 
 		String query = q.trim();
 		if (query.isEmpty()) {
@@ -47,6 +49,13 @@ public class SearchController {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "k must be between 1 and " + MAX_K);
 		}
 
-		return searchService.search(query, k);
+		SearchMode searchMode;
+		try {
+			searchMode = SearchMode.parse(mode);
+		} catch (IllegalArgumentException e) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "mode must be vector, keyword or hybrid");
+		}
+
+		return searchService.search(query, k, searchMode);
 	}
 }
