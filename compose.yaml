@@ -17,17 +17,6 @@ services:
       - '11434:11434'
     volumes:
       - ollama_models:/root/.ollama  # so the model isn't re-downloaded every restart
-  reranker:
-    # Cross-encoder reranker (Hugging Face Text Embeddings Inference). Opt-in: only starts when the
-    # "rerank" compose profile is active, because the first start downloads the model (~1 GB).
-    image: 'ghcr.io/huggingface/text-embeddings-inference:cpu-1.8'
-    command: --model-id BAAI/bge-reranker-base
-    profiles: [rerank]
-    ports:
-      - '8081:80'
-    volumes:
-      - reranker_models:/data
 volumes:
   pgdata:
   ollama_models:
-  reranker_models:
