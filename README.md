@@ -25,7 +25,7 @@ This project is a production-shaped answer to both, built phase by phase.
 | 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | 📋 Planned |
 | 6 | Grounded answers with citations (Spring AI `ChatClient` + Claude), guardrails, OpenTelemetry → Langfuse | 📋 Planned |
 | 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
-| 9 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
+| 8 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
 
 > **Current limitation:** access filtering (phase 5) is not built yet, so every caller can retrieve every chunk. The [example below](#why-access-control-matters) shows exactly why phase 5 exists.
 
