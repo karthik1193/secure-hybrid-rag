@@ -1,67 +1,60 @@
 package com.ai.secure_hybrid_rag.search;
 
-import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
-/**
- * Cross-encoder reranking via Hugging Face Text Embeddings Inference (TEI) running bge-reranker
- * locally, so chunk text never leaves our infrastructure.
- * <p>
- * Fails open: if the reranker is down or slow, search still answers with the RRF order.
- * Reranking improves quality; it must not take search down with it.
- */
-@Slf4j
-class TeiReranker implements Reranker {
+public class TeiReranker implements Reranker{
 
-    record RerankRequest(String query, List<String> texts, boolean truncate) {
+    private static final Logger log = LoggerFactory.getLogger(TeiReranker.class);
+    private final RestClient client;
+
+    public TeiReranker(RestClient client) {
+        this.client = client;
     }
 
-    record RerankResult(int index, double score) {
-    }
-
-    private final RestClient restClient;
-    private final Reranker fallback = new PassThroughReranker();
-
-    TeiReranker(RestClient restClient) {
-        this.restClient = restClient;
-    }
+    // JSON shapes of TEI's /rerank API
+    record RerankRequest(String query, List<String> texts, boolean raw_scores) {}
+    record RerankResult(int index, double score) {}
 
     @Override
-    public List<SearchHit> rerank(String query, List<SearchHit> candidates, int limit) {
-        if (candidates.isEmpty()) {
-            return candidates;
-        }
-        List<String> texts = candidates.stream().map(SearchHit::content).toList();
+    public List<RetrievedChunk> rerank(String query, List<RetrievedChunk> candidates, int k) {
+
+        if (candidates.isEmpty()) return candidates;
         long start = System.nanoTime();
         try {
-            // TEI returns [{index, score}] sorted by score descending; index points into texts.
-            List<RerankResult> results = restClient.post()
+            List<String> texts = candidates.stream().map(RetrievedChunk::content).toList();
+
+            List<RerankResult> results = client.post()
                     .uri("/rerank")
                     .body(new RerankRequest(query, texts, true))
                     .retrieve()
-                    .body(new ParameterizedTypeReference<>() {
-                    });
-            if (results == null) {
-                throw new RestClientException("empty rerank response");
-            }
+                    .body(new ParameterizedTypeReference<List<RerankResult>>() {});
 
-            List<SearchHit> reranked = new ArrayList<>(Math.min(limit, results.size()));
-            for (RerankResult r : results) {
-                if (reranked.size() == limit) break;
-                SearchHit hit = candidates.get(r.index());
-                reranked.add(hit.withRanks(r.score(), hit.vectorRank(), hit.keywordRank()));
-            }
-            log.info("Rerank candidates={} returned={} durationMs={}",
+            if (results == null) return candidates.stream().limit(k).toList();
+
+            List<RetrievedChunk> reranked = results.stream()
+                    .sorted(Comparator.comparingDouble(RerankResult::score).reversed())
+                    .limit(k)
+                    .map(r -> {
+                        RetrievedChunk c = candidates.get(r.index());
+                        return new RetrievedChunk(c.chunkId(), c.title(), c.chunkIndex(), c.content(),
+                                c.department(), c.clearanceLevel(), r.score());
+                    })
+                    .toList();
+
+            log.info("Reranked {} candidates to {} in {} ms",
                     candidates.size(), reranked.size(), (System.nanoTime() - start) / 1_000_000);
             return reranked;
-        } catch (RestClientException | IndexOutOfBoundsException e) {
-            log.warn("Rerank failed, falling back to RRF order reason={}", e.getMessage());
-            return fallback.rerank(query, candidates, limit);
+
+        } catch (RestClientException e) {
+            log.warn("Reranker unavailable, falling back to RRF order: {}", e.getClass().getSimpleName());
+            return candidates.stream().limit(k).toList();   // fail open
         }
     }
 }

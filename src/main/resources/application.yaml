@@ -5,6 +5,11 @@ spring:
     open-in-view: false
     hibernate:
       ddl-auto: validate
+  web:
+    error:
+      # Never send stack traces to API clients (devtools turns them on locally).
+      # Spring Boot 4 name; the old server.error.include-stacktrace is ignored.
+      include-stacktrace: never
   ai:
     ollama:
       base-url: http://localhost:11434
@@ -26,7 +31,7 @@ logging:
 
 rag:
   rerank:
-    # true = TeiReranker (start the "reranker" compose service), false = keep RRF order.
-    enabled: false
-    url: http://localhost:8081
-    timeout: 5s
+    enabled: true
+    base-url: http://localhost:8081
+    connect-timeout: 2s
+    read-timeout: 5s
