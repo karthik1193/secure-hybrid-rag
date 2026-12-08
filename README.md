@@ -21,7 +21,7 @@ This project is a production-shaped answer to both, built phase by phase.
 | 2 | PDF ingestion, token chunking, department + clearance metadata per chunk | ✅ Done |
 | 3 | Local embeddings (nomic-embed-text), HNSW index, PII redaction, structured logs, vector search | ✅ Done |
 | 4 | Keyword search (Postgres full-text + GIN), Reciprocal Rank Fusion, cross-encoder reranking | ✅ Done |
-| 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | 🚧 In progress |
+| 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
 | 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | 📋 Planned |
 | 6 | Grounded answers with citations (Spring AI `ChatClient` + Claude), guardrails, OpenTelemetry → Langfuse | 📋 Planned |
 | 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
@@ -161,7 +161,7 @@ With `enabled: true`, `mode=hybrid` reranks the fused top 10. If the container i
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/api/documents` | Multipart upload: `file` (PDF), `title`, `department`, `clearanceLevel` (0–3). Returns `201` with the document id and chunk count. Returns `422` if the PDF has no extractable text. |
-| `GET` | `/api/search` | `q` (required, max 1000 chars), `k` (1–20, default 5), `mode` (`vector` \| `keyword` \| `hybrid`, default `vector`). Unknown modes return `400`. |
+| `GET` | `/api/search` | `q` (required, max 1000 chars), `k` (1–20, default 5), `mode` (`vector` \| `keyword` \| `hybrid`, default `vector`), `rerank` (hybrid only, default `true`; `false` returns the plain RRF order). Unknown modes return `400`. |
 | `GET` | `/actuator/health` | Health check with database details. |
 
 Clearance levels: `0` public, `1` employee, `2` manager, `3` executive.
@@ -206,6 +206,36 @@ The same query with the cross-encoder enabled:
 
 RRF scores for #1 and #2 differ by about 0.016. The cross-encoder puts one clearly relevant chunk at a positive score and everything else far below zero. That gap is what will let phase 6 answer "not found in your documents" instead of guessing. Measured latency on a laptop CPU: about 2 s for 10 candidates once warm.
 
+### Retrieval evaluation (phase 4b)
+
+[`eval/questions.yaml`](eval/questions.yaml) holds 18 labelled questions: 6 **paraphrase** (few shared words, e.g. "How much vacation do I get each year?"), 6 **exact** (codes and terms such as `BG-ALPHA`) and 6 **mixed**. Each question is labelled with a text snippet from the chunk that answers it, so labels survive re-ingestion and chunk size changes. [`eval/evaluate.py`](eval/evaluate.py) asks every question in four modes and reports recall@5 and MRR, overall and per question type.
+
+```bash
+# app running on :8080, reranker up (--profile rerank) and rag.rerank.enabled=true
+cd eval
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python evaluate.py --show-misses      # writes eval/results/latest.md
+```
+
+| Mode | Recall@5 | MRR | MRR paraphrase | MRR exact | MRR mixed | Median latency |
+|---|---|---|---|---|---|---|
+| vector | 1.00 | 0.824 | 0.833 | 0.722 | 0.917 | 56 ms |
+| keyword | 0.39 | 0.389 | 0.000 | 0.833 | 0.333 | 2 ms |
+| hybrid (RRF) | 1.00 | 0.889 | 0.833 | 0.917 | 0.917 | 49 ms |
+| hybrid + rerank | 0.94 | **0.907** | 0.722 | **1.000** | **1.000** | 1830 ms |
+
+Measured 2026-12-07 on a MacBook Air (CPU only), k=5. Full per-question ranks: [`eval/results/latest.md`](eval/results/latest.md).
+
+What the numbers show:
+
+- **Keyword search alone fails on natural questions.** `websearch_to_tsquery` ANDs every word, so "How much vacation do I get each year?" matches nothing. It found 0 of 6 paraphrase questions, but ranked 5 of 6 exact-term questions first.
+- **Vector search finds everything but ranks exact terms lower.** `inc-date-shortname` came 3rd and `PeopleHub portal` 2nd, because an embedding has no idea that a code name must match exactly.
+- **RRF takes the best of both.** Recall stays at 1.00 and exact-term MRR rises from 0.72 to 0.92, with no extra latency: both searches together take about 50 ms.
+- **The reranker gives the best ordering but costs 1.8 s and one miss.** Exact and mixed questions all rank 1st. But it dropped "What happens to someone who keeps getting poor reviews?" out of the top 5, because the cross-encoder did not link "poor reviews" to "rated 1 or 2 ... performance improvement plan". Reranking is a trade-off to measure, not a free win.
+
+The script warns when the "hybrid + rerank" scores all fall in RRF's range, which means the reranker failed open and the row is not a real rerank result.
+
 ### Why access control matters
 
 In the first table, result #3 is a **manager-only (clearance 2) salary chunk returned to an anonymous caller**, just because the question was vaguely related. The PeopleHub results also include clearance 2 and 3 chunks. This is the core risk of enterprise RAG: retrieval is good at finding things, including things the user should never see. Phase 5 closes this gap at the database layer, and phase 7 adds automated leak tests to prove it stays closed.
@@ -228,6 +258,7 @@ src/main/java/com/ai/secure_hybrid_rag/
 └── ingestion/    JPA entities and repositories
 src/main/resources/db/migration/   V1..V5 Flyway migrations (V5 = tsvector column + GIN index)
 samples/                           Fictional company documents + manifest
+eval/                              Python retrieval eval: questions.yaml, evaluate.py, results/
 ```
 
 ---
@@ -247,7 +278,7 @@ samples/                           Fictional company documents + manifest
 
 ## Roadmap details
 
-- **4b: Evaluation (in progress).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
+- **4b: Evaluation (done; next: OR-style keyword query, candidate pool and chunk size experiments).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
 - **5: Access control.** JWT (Keycloak) roles mapped to department and clearance. Per-request Postgres session settings plus **row-level security policies** on `chunks`. An audit log of which chunk ids each user retrieved.
 - **6: Answers.** `POST /api/ask` sends the retrieved chunks to Claude via Spring AI `ChatClient` and returns the answer with chunk citations. Prompt-injection and output-PII guardrails as advisors, a reranker-score cutoff for "not found", and OpenTelemetry traces into Langfuse (latency, tokens, cost per step).
 - **7: Integration tests** with Testcontainers, including "an HR employee can never retrieve finance clearance-2 chunks" for every search mode.
