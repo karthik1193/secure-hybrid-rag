@@ -74,9 +74,16 @@ public class SearchService {
     }
 
     public List<RetrievedChunk> hybridSearch(String query, int k) {
+        return hybridSearch(query, k, true);
+    }
+
+    public List<RetrievedChunk> hybridSearch(String query, int k, boolean rerank) {
 
         List<RetrievedChunk> v  = search(query, CANDIDATES);        // top 20 by vector
         List<RetrievedChunk> kw = keywordSearch(query, CANDIDATES); // up to 20 by keyword
+        if (!rerank) {
+            return RrfFusion.fuse(v, kw, k);                        // plain RRF, no cross-encoder
+        }
         List<RetrievedChunk> fused = RrfFusion.fuse(v, kw, RERANK_CANDIDATES);
         return reranker.rerank(query, fused, k);
     }

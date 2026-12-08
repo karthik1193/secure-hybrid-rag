@@ -1,0 +1,110 @@
+# Labelled questions for the retrieval eval (phase 4b).
+#
+# Each question lists one or more text snippets from the chunk that answers it.
+# A returned chunk counts as relevant if its content contains any snippet
+# (case-insensitive, whitespace collapsed). Labelling by text instead of chunk id
+# keeps the labels valid after a re-ingest or a change to chunk size.
+#
+# Snippets avoid PII on purpose: the employee-records doc is redacted before embedding.
+#
+# type:
+#   paraphrase - few or no words shared with the document; vector search should win
+#   exact      - codes, names and numbers; keyword search should win
+#   mixed      - natural question with some exact terms; hybrid should win
+
+questions:
+  # ---- paraphrase ----
+  - id: p1
+    type: paraphrase
+    doc: hr-leave-policy
+    question: How much vacation do I get each year?
+    contains: ["22 days of paid time off"]
+  - id: p2
+    type: paraphrase
+    doc: hr-leave-policy
+    question: How long can new mothers and fathers stay home after a baby arrives?
+    contains: ["16 weeks of fully paid parental leave"]
+  - id: p3
+    type: paraphrase
+    doc: hr-performance-review-guide
+    question: What happens to someone who keeps getting poor reviews?
+    contains: ["60-day performance improvement plan"]
+  - id: p4
+    type: paraphrase
+    doc: finance-q3-earnings-summary
+    question: How much money did the company bring in last quarter?
+    contains: ["total revenue of $48.2 million"]
+  - id: p5
+    type: paraphrase
+    doc: engineering-incident-runbook
+    question: What do we do if the main database goes down?
+    contains: ["promote the replica in us-west-2"]
+  - id: p6
+    type: paraphrase
+    doc: company-handbook-mixed
+    question: How long can the business keep going with the cash it has?
+    contains: ["31 months of operations"]
+
+  # ---- exact ----
+  - id: e1
+    type: exact
+    doc: engineering-credential-rotation
+    question: BG-ALPHA
+    contains: ["break-glass account BG-ALPHA"]
+  - id: e2
+    type: exact
+    doc: finance-acquisition-memo
+    question: Project Juniper purchase price
+    contains: ["purchase price is $31 million"]
+  - id: e3
+    type: exact
+    doc: hr-leave-policy
+    question: PeopleHub portal
+    contains: ["PeopleHub portal"]
+  - id: e4
+    type: exact
+    doc: qa-release-test-plan
+    question: Atlas 5.4 regression suite 1,840 tests
+    contains: ["1,840 tests"]
+  - id: e5
+    type: exact
+    doc: finance-salary-bands-2026
+    question: merit budget
+    contains: ["merit budget is 3.5 percent"]
+  - id: e6
+    type: exact
+    doc: engineering-incident-runbook
+    question: inc-date-shortname
+    contains: ["inc-date-shortname"]
+
+  # ---- mixed ----
+  - id: m1
+    type: mixed
+    doc: engineering-credential-rotation
+    question: How often do the payment API secrets get rotated?
+    contains: ["Payment API secrets rotate every 60 days"]
+  - id: m2
+    type: mixed
+    doc: company-handbook-mixed
+    question: How big is the home office budget for each employee?
+    contains: ["$1,200 yearly home office budget"]
+  - id: m3
+    type: mixed
+    doc: hr-performance-review-guide
+    question: When are final performance ratings shared with employees?
+    contains: ["second week of April"]
+  - id: m4
+    type: mixed
+    doc: qa-release-test-plan
+    question: Which browsers is the dashboard editor tested on?
+    contains: ["Chrome, Firefox, and Safari"]
+  - id: m5
+    type: mixed
+    doc: finance-salary-bands-2026
+    question: What is the salary range for an L5 engineer?
+    contains: ["L5: $142,000 to $171,000"]
+  - id: m6
+    type: mixed
+    doc: finance-acquisition-memo
+    question: What are the main risks of acquiring Lumen Metrics?
+    contains: ["pending patent dispute"]

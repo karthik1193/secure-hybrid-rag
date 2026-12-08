@@ -28,7 +28,9 @@ public class SearchController {
     public List<RetrievedChunk> search(
             @RequestParam String q,
             @RequestParam(defaultValue = "5") int k,
-            @RequestParam(defaultValue = "vector") String mode) {
+            @RequestParam(defaultValue = "vector") String mode,
+            // Only used by mode=hybrid. rerank=false returns the RRF order, so the eval can compare both.
+            @RequestParam(defaultValue = "true") boolean rerank) {
 
         String query = q.trim();
         if (query.isEmpty()) {
@@ -46,7 +48,7 @@ public class SearchController {
         return switch (mode) {
             case "vector" -> searchService.search(query, k);
             case "keyword" ->  searchService.keywordSearch(query, k);
-            case "hybrid" -> searchService.hybridSearch(query, k);
+            case "hybrid" -> searchService.hybridSearch(query, k, rerank);
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "mode must be one of: vector, keyword or hybrid");
         };
     }

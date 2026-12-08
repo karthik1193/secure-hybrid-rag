@@ -1,1 +1,290 @@
-# secure-hybrid-rag
+# Secure Hybrid RAG
+
+**Enterprise document search with hybrid retrieval, cross-encoder reranking, PII redaction and (in progress) role-based access control enforced in the database.**
+
+Built with Java 21, Spring Boot 4, Spring AI, PostgreSQL + pgvector, and local models via Ollama and Hugging Face TEI.
+
+Most RAG demos answer *"can the model find the right paragraph?"*. Enterprise RAG has to answer two harder questions as well:
+
+1. **Who is allowed to see that paragraph?** An HR policy, a salary band and an acquisition memo all live in the same index.
+2. **What must never be stored or sent anywhere?** SSNs, emails and phone numbers inside source documents.
+
+This project is a production-shaped answer to both, built phase by phase.
+
+---
+
+## Status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Spring Boot skeleton, pgvector Postgres in Docker, Flyway | ✅ Done |
+| 2 | PDF ingestion, token chunking, department + clearance metadata per chunk | ✅ Done |
+| 3 | Local embeddings (nomic-embed-text), HNSW index, PII redaction, structured logs, vector search | ✅ Done |
+| 4 | Keyword search (Postgres full-text + GIN), Reciprocal Rank Fusion, cross-encoder reranking | ✅ Done |
+| 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
+| 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | 📋 Planned |
+| 6 | Grounded answers with citations (Spring AI `ChatClient` + Claude), guardrails, OpenTelemetry → Langfuse | 📋 Planned |
+| 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
+| 9 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
+
+> **Current limitation:** access filtering (phase 5) is not built yet, so every caller can retrieve every chunk. The [example below](#why-access-control-matters) shows exactly why phase 5 exists.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Ingestion["Ingestion: POST /api/documents"]
+        PDF[PDF + department + clearance] --> R[PDF reader<br/>per page]
+        R --> PII[PII redaction<br/>SSN, email, phone]
+        PII --> S[Token splitter<br/>500 tokens]
+        S --> E1[Embed<br/>nomic-embed-text<br/>'search_document: ']
+        E1 --> DB[(PostgreSQL<br/>pgvector HNSW<br/>+ tsvector GIN)]
+    end
+
+    subgraph Retrieval["Retrieval: GET /api/search"]
+        Q[Question] --> E2[Embed<br/>'search_query: ']
+        Q --> KW[websearch_to_tsquery]
+        E2 --> V[Vector top 20<br/>cosine via HNSW]
+        KW --> K[Keyword top 20<br/>ts_rank_cd via GIN]
+        V --> F[RRF fusion<br/>top 10]
+        K --> F
+        F --> RR[Cross-encoder rerank<br/>bge-reranker-base<br/>optional, fails open]
+        RR --> OUT[Top k chunks]
+    end
+
+    DB --- V
+    DB --- K
+```
+
+**Planned (phases 5 and 6):** the database connection carries the caller's roles, and Postgres row-level security drops chunks above their clearance *before* ranking. The top chunks then go to an LLM, which answers with citations.
+
+---
+
+## How retrieval works
+
+| Stage | What it does | Why |
+|---|---|---|
+| **Vector search** | Embeds the question with `nomic-embed-text` and takes the 20 nearest chunks by cosine distance (HNSW index). | Finds meaning: *"vacation allowance"* matches "paid time off". |
+| **Keyword search** | `websearch_to_tsquery('english', q)` against a stored, generated `tsvector` column with a GIN index, ranked by `ts_rank_cd`. | Finds exact terms that embeddings blur: product names, codes, made-up words like "PeopleHub". |
+| **Reciprocal Rank Fusion** | Each list gives a chunk `1 / (60 + rank)`; scores are summed. A chunk missing from a list gets 0 from it. | Combines lists by **position**, so cosine and `ts_rank_cd` never need to be put on the same scale. Chunks found by both retrievers rise to the top. |
+| **Cross-encoder rerank** | Sends the question and each of the top 10 fused chunks *together* to `BAAI/bge-reranker-base` (via TEI) and sorts by its relevance score. | RRF only knows positions. The cross-encoder reads question and chunk side by side and scores actual relevance. |
+
+---
+
+## Key design decisions
+
+| Decision | Why |
+|---|---|
+| **Redact PII before chunking and embedding** | Once text is embedded, PII lives in vectors, logs and backups. Redacting at the entry point means nothing downstream ever sees it. `PiiRedactor` is an interface, so the regex implementation can be swapped for Presidio or Cloud DLP. |
+| **Local embeddings and reranker (Ollama, TEI)** | These touch every document. Running them locally means raw documents never leave our infrastructure. Only the LLM (phase 6) will be hosted, and it sees just a few permitted, redacted chunks per question. |
+| **Hybrid retrieval instead of vectors only** | Vectors find meaning, keywords find exact terms. RRF merges them by rank, so their incompatible score scales never need normalising. |
+| **Keyword index as a generated column** | `content_tsv` is `GENERATED ALWAYS AS (to_tsvector('english', content)) STORED`, so Postgres stems each chunk once at write time and keeps it in sync. Searches only stem the question. |
+| **Two candidate sizes** | Each retriever returns 20 candidates (cheap DB queries), but only the fused top 10 go to the reranker (one model pass per chunk). This halved rerank latency on a laptop CPU, from about 4 s to about 2 s. |
+| **Reranker is optional and fails open** | Selected by `rag.rerank.enabled`. If TEI is down or slower than the read timeout (5 s), search logs a warning and returns the RRF order. A broken reranker may lower quality, but it never makes search unavailable. |
+| **Own schema plus plain SQL for search, not a framework vector store** | Access control will be enforced by Postgres row-level security on our own `chunks` table. A framework-managed store would own the schema and sit outside that policy. JPA handles writes and JdbcTemplate handles the search queries. |
+| **Access control in the database (phase 5), not in Java** | A `WHERE department = ?` in application code is one forgotten filter away from a leak. RLS applies to every query, including ones written later. |
+| **Schema changes as Flyway migrations, expand → backfill → contract** | Example: the embedding column was added nullable (V3), every chunk was re-embedded, then `SET NOT NULL` (V4). |
+| **Structured JSON logs with ids, counts and timings, never content** | Logs are the most common accidental PII leak. Search and rerank logs record sizes and durations, never the query or chunk text. |
+
+---
+
+## Tech stack
+
+- **Java 21**, **Spring Boot 4.2** (MVC), **Spring AI 2.1**
+- **PostgreSQL 16 + pgvector**: `vector(768)` with an HNSW index (cosine), plus a generated `tsvector` column with a GIN index
+- **Ollama** with `nomic-embed-text` (768-dim embeddings)
+- **Hugging Face Text Embeddings Inference (TEI)** with `BAAI/bge-reranker-base` (optional cross-encoder)
+- **Flyway** migrations, **Hibernate** with `hibernate-vector`, Spring `RestClient`
+- **Docker Compose**, started automatically by `spring-boot-docker-compose`; **Testcontainers** for tests
+- ECS-format **structured JSON logging**
+
+---
+
+## Quick start
+
+**Prerequisites:** Java 21+, Docker Desktop.
+
+```bash
+git clone https://github.com/karthik1193/secure-hybrid-rag.git
+cd secure-hybrid-rag
+
+# Start Postgres + Ollama and pull the embedding model (first time only)
+docker compose up -d
+docker compose exec ollama ollama pull nomic-embed-text
+
+# Run the app (Flyway applies all migrations on startup)
+./mvnw spring-boot:run
+```
+
+**Ingest a document.** Every sample is fictional; [`samples/manifest.yaml`](samples/manifest.yaml) lists each file's department and clearance level.
+
+```bash
+curl -F file=@samples/hr-leave-policy.pdf \
+     -F title="HR Leave Policy" -F department=hr -F clearanceLevel=1 \
+     http://localhost:8080/api/documents
+```
+
+**Search:**
+
+```bash
+# mode = vector (default) | keyword | hybrid
+curl "http://localhost:8080/api/search?q=vacation%20allowance&k=3&mode=hybrid"
+```
+
+### Optional: cross-encoder reranker
+
+The reranker runs in its own container behind a Compose profile, so it never starts unless asked:
+
+```bash
+docker compose --profile rerank up -d reranker   # first start downloads the model (~1 GB)
+```
+
+Then enable it in `application.yaml`:
+
+```yaml
+rag:
+  rerank:
+    enabled: true              # false = keep RRF order
+    base-url: http://localhost:8081
+    connect-timeout: 2s
+    read-timeout: 5s
+```
+
+With `enabled: true`, `mode=hybrid` reranks the fused top 10. If the container is stopped, search still works and logs one warning.
+
+---
+
+## API
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/api/documents` | Multipart upload: `file` (PDF), `title`, `department`, `clearanceLevel` (0–3). Returns `201` with the document id and chunk count. Returns `422` if the PDF has no extractable text. |
+| `GET` | `/api/search` | `q` (required, max 1000 chars), `k` (1–20, default 5), `mode` (`vector` \| `keyword` \| `hybrid`, default `vector`), `rerank` (hybrid only, default `true`; `false` returns the plain RRF order). Unknown modes return `400`. |
+| `GET` | `/actuator/health` | Health check with database details. |
+
+Clearance levels: `0` public, `1` employee, `2` manager, `3` executive.
+
+> The `similarity` field in search results holds a different kind of score per mode: cosine similarity (vector), `ts_rank_cd` (keyword), RRF score (hybrid), or the cross-encoder logit (hybrid with reranking). Compare scores only within one response.
+
+---
+
+## Results so far
+
+### Semantic search finds meaning, not words
+
+`q = "vacation allowance"`, `mode = vector`:
+
+| # | Document | Chunk excerpt | Similarity |
+|---|---|---|---|
+| 1 | HR Leave Policy | "All full-time employees receive 22 days of **paid time off** per year…" | 0.618 |
+| 2 | HR Leave Policy | "Sick leave is separate from paid time off…" | 0.604 |
+| 3 | Finance Salary Bands 2026 | "The 2026 merit budget is 3.5 percent of payroll…" | 0.554 |
+
+The top hit never contains the word "vacation". Keyword search returns nothing for this query, and hybrid search returns the same three chunks as vector search, because a list that finds nothing contributes nothing to RRF.
+
+### Hybrid search fixes what vectors miss
+
+`q = "PeopleHub portal"`. "PeopleHub" is a made-up product name the embedding model has never seen:
+
+| Mode | #1 result | Why |
+|---|---|---|
+| vector | Hr Employee Records, chunk 0 | Matches the general "HR" meaning, not the product |
+| keyword | HR Leave Policy, chunk 1 | The only chunk that literally contains "PeopleHub" |
+| **hybrid** | **HR Leave Policy, chunk 1** (RRF 0.0325 = 1/62 + 1/61) | Vector #2 plus keyword #1 beats any single-list #1 |
+
+### Reranking separates relevant from irrelevant
+
+The same query with the cross-encoder enabled:
+
+| # | Chunk | Rerank score |
+|---|---|---|
+| 1 | HR Leave Policy, chunk 1 | **+1.05** |
+| 2 | Hr Employee Records, chunk 1 | −7.76 |
+| 3 | Engineering Incident Runbook, chunk 1 | −8.50 |
+
+RRF scores for #1 and #2 differ by about 0.016. The cross-encoder puts one clearly relevant chunk at a positive score and everything else far below zero. That gap is what will let phase 6 answer "not found in your documents" instead of guessing. Measured latency on a laptop CPU: about 2 s for 10 candidates once warm.
+
+### Retrieval evaluation (phase 4b)
+
+[`eval/questions.yaml`](eval/questions.yaml) holds 18 labelled questions: 6 **paraphrase** (few shared words, e.g. "How much vacation do I get each year?"), 6 **exact** (codes and terms such as `BG-ALPHA`) and 6 **mixed**. Each question is labelled with a text snippet from the chunk that answers it, so labels survive re-ingestion and chunk size changes. [`eval/evaluate.py`](eval/evaluate.py) asks every question in four modes and reports recall@5 and MRR, overall and per question type.
+
+```bash
+# app running on :8080, reranker up (--profile rerank) and rag.rerank.enabled=true
+cd eval
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python evaluate.py --show-misses      # writes eval/results/latest.md
+```
+
+| Mode | Recall@5 | MRR | MRR paraphrase | MRR exact | MRR mixed | Median latency |
+|---|---|---|---|---|---|---|
+| vector | 1.00 | 0.824 | 0.833 | 0.722 | 0.917 | 56 ms |
+| keyword | 0.39 | 0.389 | 0.000 | 0.833 | 0.333 | 2 ms |
+| hybrid (RRF) | 1.00 | 0.889 | 0.833 | 0.917 | 0.917 | 49 ms |
+| hybrid + rerank | 0.94 | **0.907** | 0.722 | **1.000** | **1.000** | 1830 ms |
+
+Measured 2026-12-07 on a MacBook Air (CPU only), k=5. Full per-question ranks: [`eval/results/latest.md`](eval/results/latest.md).
+
+What the numbers show:
+
+- **Keyword search alone fails on natural questions.** `websearch_to_tsquery` ANDs every word, so "How much vacation do I get each year?" matches nothing. It found 0 of 6 paraphrase questions, but ranked 5 of 6 exact-term questions first.
+- **Vector search finds everything but ranks exact terms lower.** `inc-date-shortname` came 3rd and `PeopleHub portal` 2nd, because an embedding has no idea that a code name must match exactly.
+- **RRF takes the best of both.** Recall stays at 1.00 and exact-term MRR rises from 0.72 to 0.92, with no extra latency: both searches together take about 50 ms.
+- **The reranker gives the best ordering but costs 1.8 s and one miss.** Exact and mixed questions all rank 1st. But it dropped "What happens to someone who keeps getting poor reviews?" out of the top 5, because the cross-encoder did not link "poor reviews" to "rated 1 or 2 ... performance improvement plan". Reranking is a trade-off to measure, not a free win.
+
+The script warns when the "hybrid + rerank" scores all fall in RRF's range, which means the reranker failed open and the row is not a real rerank result.
+
+### Why access control matters
+
+In the first table, result #3 is a **manager-only (clearance 2) salary chunk returned to an anonymous caller**, just because the question was vaguely related. The PeopleHub results also include clearance 2 and 3 chunks. This is the core risk of enterprise RAG: retrieval is good at finding things, including things the user should never see. Phase 5 closes this gap at the database layer, and phase 7 adds automated leak tests to prove it stays closed.
+
+### PII redaction
+
+The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) contains fake SSNs, emails and phone numbers. They are stored as `[REDACTED_SSN]`, `[REDACTED_EMAIL]` and `[REDACTED_PHONE]`. The sample also contains **known gaps on purpose**: names, a test card number and an SSN without dashes. That documents what a regex redactor cannot catch and why an NER-based redactor is the next step.
+
+---
+
+## Project layout
+
+```
+src/main/java/com/ai/secure_hybrid_rag/
+├── controller/   HybridRagController (upload), SearchController (mode switch + validation)
+├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid)
+├── search/       RetrievedChunk, RrfFusion, Reranker, TeiReranker, PassThroughReranker
+├── config/       RerankConfig (picks TEI or pass-through from rag.rerank.enabled)
+├── guardrails/   PiiRedactor, RegexPiiRedactor
+└── ingestion/    JPA entities and repositories
+src/main/resources/db/migration/   V1..V5 Flyway migrations (V5 = tsvector column + GIN index)
+samples/                           Fictional company documents + manifest
+eval/                              Python retrieval eval: questions.yaml, evaluate.py, results/
+```
+
+---
+
+## Testing
+
+```bash
+./mvnw test
+```
+
+- `RegexPiiRedactorTest`: each PII type, several phone formats, repeated matches, null/blank input, and normal text left untouched.
+- `RrfFusionTest`: chunk found by both lists ranks first with the exact RRF score, empty-list cases, limits, and the fused score replacing the original.
+- `EmbeddingExplorationTest`: 768-dim vectors, similar texts closer than unrelated ones (needs Ollama running).
+- `PdfReaderExplorationTest`: PDF text extraction on the samples.
+
+---
+
+## Roadmap details
+
+- **4b: Evaluation (done; next: OR-style keyword query, candidate pool and chunk size experiments).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
+- **5: Access control.** JWT (Keycloak) roles mapped to department and clearance. Per-request Postgres session settings plus **row-level security policies** on `chunks`. An audit log of which chunk ids each user retrieved.
+- **6: Answers.** `POST /api/ask` sends the retrieved chunks to Claude via Spring AI `ChatClient` and returns the answer with chunk citations. Prompt-injection and output-PII guardrails as advisors, a reranker-score cutoff for "not found", and OpenTelemetry traces into Langfuse (latency, tokens, cost per step).
+- **7: Integration tests** with Testcontainers, including "an HR employee can never retrieve finance clearance-2 chunks" for every search mode.
+- **9: Live demo** on GCP: Cloud Run, Cloud SQL with pgvector, Artifact Registry, Secret Manager, all in Terraform, with demo users per role and a budget alert.
+- **Stretch:** document versioning and re-indexing, per-section clearance (see `company-handbook-mixed.pdf`), and Presidio for NER-based PII detection.
+
+---
+
+*All sample documents describe **Halden Systems**, a fictional company. No real personal or company data is used anywhere in this repository.*
