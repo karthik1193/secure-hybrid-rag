@@ -1,0 +1,53 @@
+package com.ai.secure_hybrid_rag.controller;
+
+import com.ai.secure_hybrid_rag.search.RetrievedChunk;
+import com.ai.secure_hybrid_rag.service.SearchService;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/search")
+public class SearchController {
+
+    private static final int MAX_K = 20;
+    private static final int MAX_QUERY_LENGTH = 1000;
+
+    private final SearchService searchService;
+
+    public SearchController(SearchService searchService) {
+        this.searchService = searchService;
+    }
+
+    @GetMapping
+    public List<RetrievedChunk> search(
+            @RequestParam String q,
+            @RequestParam(defaultValue = "5") int k,
+            @RequestParam(defaultValue = "vector") String mode) {
+
+        String query = q.trim();
+        if (query.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "q must not be blank");
+        }
+        // Every query is embedded, so cap its size: a huge q is slow to embed and never a real question.
+        if (query.length() > MAX_QUERY_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "q must be at most " + MAX_QUERY_LENGTH + " characters");
+        }
+        if (k < 1 || k > MAX_K) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "k must be between 1 and " + MAX_K);
+        }
+
+        return switch (mode) {
+            case "vector" -> searchService.search(query, k);
+            case "keyword" ->  searchService.keywordSearch(query, k);
+            case "hybrid" -> searchService.hybridSearch(query, k);
+            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "mode must be one of: vector, keyword or hybrid");
+        };
+    }
+}
