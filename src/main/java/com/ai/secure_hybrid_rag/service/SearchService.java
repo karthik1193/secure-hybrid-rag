@@ -3,13 +3,16 @@ package com.ai.secure_hybrid_rag.service;
 import com.ai.secure_hybrid_rag.search.Reranker;
 import com.ai.secure_hybrid_rag.search.RetrievedChunk;
 import com.ai.secure_hybrid_rag.search.RrfFusion;
+import com.ai.secure_hybrid_rag.security.UserAccess;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 import java.util.StringJoiner;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 @Service
 public class SearchService {
@@ -19,14 +22,16 @@ public class SearchService {
     private static final int CANDIDATES = 20;
     private static final int RERANK_CANDIDATES = 10;
     private final Reranker reranker;
+    private final TransactionTemplate tx;
 
-    public SearchService(EmbeddingModel embeddingModel, JdbcTemplate jdbcTemplate, Reranker reranker) {
+    public SearchService(EmbeddingModel embeddingModel, JdbcTemplate jdbcTemplate, Reranker reranker, TransactionTemplate tx) {
         this.embeddingModel =  embeddingModel;
         this.jdbcTemplate = jdbcTemplate;
         this.reranker = reranker;
+        this.tx = tx;
     }
 
-    public List<RetrievedChunk> search(String query, int k) {
+    public List<RetrievedChunk> search(String query, int k, UserAccess user) {
         float[] queryVector = embeddingModel.embed("search_query: " +query);   // which nomic prefix for questions?
         String vec = toPgVector(queryVector);
 
@@ -39,7 +44,7 @@ public class SearchService {
         LIMIT ?
         """;
 
-        return jdbcTemplate.query(sql, (rs, rowNum) -> new RetrievedChunk(
+        return withAccess(user, () ->jdbcTemplate.query(sql, (rs, rowNum) -> new RetrievedChunk(
                 rs.getObject("id", UUID.class),
                 rs.getString("title"),
                 rs.getInt("chunk_index"),            // chunk_index
@@ -47,10 +52,10 @@ public class SearchService {
                 rs.getString("department"),            // department
                 rs.getShort("clearance_level"),            // clearance_level → short
                 rs.getDouble("similarity")             // similarity → double
-        ), vec, vec, k);    // one value per ?, in order
+        ), vec, vec, k));    // one value per ?, in order
     }
 
-    public List<RetrievedChunk> keywordSearch(String query, int k) {
+    public List<RetrievedChunk> keywordSearch(String query, int k, UserAccess user) {
 
         String sql = """
            SELECT c.id, d.title, c.chunk_index, c.content, c.department, c.clearance_level,
@@ -62,7 +67,7 @@ public class SearchService {
                 ORDER BY score DESC
                 LIMIT ?
            """;
-        return jdbcTemplate.query(sql, (rs, rowNum) -> new RetrievedChunk(
+        return withAccess(user, () -> jdbcTemplate.query(sql, (rs, rowNum) -> new RetrievedChunk(
                 rs.getObject("id", UUID.class),
                 rs.getString("title"),
                 rs.getInt("chunk_index"),
@@ -70,17 +75,13 @@ public class SearchService {
                 rs.getString("department"),
                 rs.getShort("clearance_level"),
                 rs.getDouble("score")
-        ), query, k);
+        ), query, k));
     }
 
-    public List<RetrievedChunk> hybridSearch(String query, int k) {
-        return hybridSearch(query, k, true);
-    }
+    public List<RetrievedChunk> hybridSearch(String query, int k, boolean rerank, UserAccess user) {
 
-    public List<RetrievedChunk> hybridSearch(String query, int k, boolean rerank) {
-
-        List<RetrievedChunk> v  = search(query, CANDIDATES);        // top 20 by vector
-        List<RetrievedChunk> kw = keywordSearch(query, CANDIDATES); // up to 20 by keyword
+        List<RetrievedChunk> v  = search(query, CANDIDATES, user);        // top 20 by vector
+        List<RetrievedChunk> kw = keywordSearch(query, CANDIDATES, user); // up to 20 by keyword
         if (!rerank) {
             return RrfFusion.fuse(v, kw, k);                        // plain RRF, no cross-encoder
         }
@@ -94,6 +95,17 @@ public class SearchService {
             sj.add(String.valueOf(f));                                      // float → String
         }
         return sj.toString();
+    }
+
+    private <T> T withAccess(UserAccess user, Supplier<T> query) {
+        return tx.execute(status -> {
+            jdbcTemplate.execute("SET LOCAL ROLE rag_app");
+            jdbcTemplate.queryForList(
+                    "SELECT set_config('app.departments', ?, true), set_config('app.clearance', ?, true)",
+                    String.join(",", user.departments()),
+                    String.valueOf(user.clearance()));
+            return query.get();
+        });
     }
 }
 
