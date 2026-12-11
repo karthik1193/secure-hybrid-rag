@@ -1,6 +1,6 @@
 # Secure Hybrid RAG
 
-**Enterprise document search with hybrid retrieval, cross-encoder reranking, PII redaction and (in progress) role-based access control enforced in the database.**
+**Enterprise document search with hybrid retrieval, cross-encoder reranking, PII redaction and role-based access control enforced in the database (in progress).**
 
 Built with Java 21, Spring Boot 4, Spring AI, PostgreSQL + pgvector, and local models via Ollama and Hugging Face TEI.
 
@@ -22,12 +22,12 @@ This project is a production-shaped answer to both, built phase by phase.
 | 3 | Local embeddings (nomic-embed-text), HNSW index, PII redaction, structured logs, vector search | ✅ Done |
 | 4 | Keyword search (Postgres full-text + GIN), Reciprocal Rank Fusion, cross-encoder reranking | ✅ Done |
 | 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
-| 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | 📋 Planned |
+| 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | 🚧 In progress: JWT auth + RLS enforced on every search; HNSW tuning and audit log next |
 | 6 | Grounded answers with citations (Spring AI `ChatClient` + Claude), guardrails, OpenTelemetry → Langfuse | 📋 Planned |
 | 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
 | 8 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
 
-> **Current limitation:** access filtering (phase 5) is not built yet, so every caller can retrieve every chunk. The [example below](#why-access-control-matters) shows exactly why phase 5 exists.
+> **Access control is enforced by Postgres:** every search runs as the `rag_app` role with the caller's JWT claims, and a row-level security policy hides chunks outside their departments or above their clearance. See the [before/after example](#why-access-control-matters). Still to do in phase 5: HNSW tuning under RLS and a retrieval audit log.
 
 ---
 
@@ -85,6 +85,10 @@ flowchart LR
 | **Reranker is optional and fails open** | Selected by `rag.rerank.enabled`. If TEI is down or slower than the read timeout (5 s), search logs a warning and returns the RRF order. A broken reranker may lower quality, but it never makes search unavailable. |
 | **Own schema plus plain SQL for search, not a framework vector store** | Access control will be enforced by Postgres row-level security on our own `chunks` table. A framework-managed store would own the schema and sit outside that policy. JPA handles writes and JdbcTemplate handles the search queries. |
 | **Access control in the database (phase 5), not in Java** | A `WHERE department = ?` in application code is one forgotten filter away from a leak. RLS applies to every query, including ones written later. |
+| **Separate `rag_app` role, switched per transaction** | Superusers and table owners bypass RLS. Searches run `SET LOCAL ROLE rag_app` plus `set_config('app.departments' / 'app.clearance', ..., true)` inside one transaction, so the values cannot leak to the next request on a pooled connection. The role is `NOLOGIN`: there is no extra password to manage. |
+| **Default deny** | The policy reads settings with `current_setting(..., true)`, which is NULL when unset, so a request that sets nothing sees only public (clearance 0) chunks. |
+| **Access rule comes from the signed token, never the request** | `departments` and `clearance` are JWT claims. A `?clearance=3` parameter would let anyone read everything. |
+| **HS256 locally, RS256 later** | One shared secret is fine while the same party signs and verifies. With a real identity provider (Keycloak), the app verifies with a public key and can never mint tokens itself; only the `JwtDecoder` bean changes. The algorithm is pinned to avoid JWT "alg confusion" attacks. |
 | **Schema changes as Flyway migrations, expand → backfill → contract** | Example: the embedding column was added nullable (V3), every chunk was re-embedded, then `SET NOT NULL` (V4). |
 | **Structured JSON logs with ids, counts and timings, never content** | Logs are the most common accidental PII leak. Search and rerank logs record sizes and durations, never the query or chunk text. |
 
@@ -114,14 +118,25 @@ cd secure-hybrid-rag
 docker compose up -d
 docker compose exec ollama ollama pull nomic-embed-text
 
+# Create a local JWT signing secret (git-ignored; the app reads it via spring.config.import)
+printf 'RAG_JWT_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
+
 # Run the app (Flyway applies all migrations on startup)
 ./mvnw spring-boot:run
+```
+
+**Get a dev token.** [`scripts/mint_token.py`](scripts/mint_token.py) plays the identity provider locally and signs a token with the same secret:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate && pip install -r eval/requirements.txt
+set -a; source .env; set +a
+TOKEN=$(python scripts/mint_token.py --sub alice --departments hr --clearance 1)
 ```
 
 **Ingest a document.** Every sample is fictional; [`samples/manifest.yaml`](samples/manifest.yaml) lists each file's department and clearance level.
 
 ```bash
-curl -F file=@samples/hr-leave-policy.pdf \
+curl -H "Authorization: Bearer $TOKEN" -F file=@samples/hr-leave-policy.pdf \
      -F title="HR Leave Policy" -F department=hr -F clearanceLevel=1 \
      http://localhost:8080/api/documents
 ```
@@ -130,7 +145,7 @@ curl -F file=@samples/hr-leave-policy.pdf \
 
 ```bash
 # mode = vector (default) | keyword | hybrid
-curl "http://localhost:8080/api/search?q=vacation%20allowance&k=3&mode=hybrid"
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/search?q=vacation%20allowance&k=3&mode=hybrid"
 ```
 
 ### Optional: cross-encoder reranker
@@ -162,7 +177,9 @@ With `enabled: true`, `mode=hybrid` reranks the fused top 10. If the container i
 |---|---|---|
 | `POST` | `/api/documents` | Multipart upload: `file` (PDF), `title`, `department`, `clearanceLevel` (0–3). Returns `201` with the document id and chunk count. Returns `422` if the PDF has no extractable text. |
 | `GET` | `/api/search` | `q` (required, max 1000 chars), `k` (1–20, default 5), `mode` (`vector` \| `keyword` \| `hybrid`, default `vector`), `rerank` (hybrid only, default `true`; `false` returns the plain RRF order). Unknown modes return `400`. |
-| `GET` | `/actuator/health` | Health check with database details. |
+| `GET` | `/actuator/health` | Health check with database details. No token needed. |
+
+All `/api/**` endpoints require `Authorization: Bearer <JWT>`; without a valid token they return `401` with the reason in the `WWW-Authenticate` header. Token claims: `sub`, `departments` (list, e.g. `["hr"]`), `clearance` (0–3), `exp`.
 
 Clearance levels: `0` public, `1` employee, `2` manager, `3` executive.
 
@@ -212,6 +229,7 @@ RRF scores for #1 and #2 differ by about 0.016. The cross-encoder puts one clear
 
 ```bash
 # app running on :8080, reranker up (--profile rerank) and rag.rerank.enabled=true
+# note: /api/search now needs a JWT; evaluate.py token support is pending (phase 5)
 cd eval
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -240,6 +258,37 @@ The script warns when the "hybrid + rerank" scores all fall in RRF's range, whic
 
 In the first table, result #3 is a **manager-only (clearance 2) salary chunk returned to an anonymous caller**, just because the question was vaguely related. The PeopleHub results also include clearance 2 and 3 chunks. This is the core risk of enterprise RAG: retrieval is good at finding things, including things the user should never see. Phase 5 closes this gap at the database layer, and phase 7 adds automated leak tests to prove it stays closed.
 
+**Before: authenticated but not filtered.** A token for `alice` (`departments: ["hr"]`, `clearance: 1`) searching `leave` gets a valid `200`, but three of her five results are above her access:
+
+| # | Chunk | Department | Clearance | Should alice see it? |
+|---|---|---|---|---|
+| 1 | HR Leave Policy, chunk 1 | hr | 1 | ✅ |
+| 2 | HR Leave Policy, chunk 0 | hr | 1 | ✅ |
+| 3 | Company Handbook (reorg + runway appendix) | hr | 3 | ❌ executive |
+| 4 | HR Employee Records | hr | 2 | ❌ manager |
+| 5 | Finance Acquisition Memo | finance | 3 | ❌ other department, executive |
+
+Authentication alone proves *who* is asking, not *what* they may see. The policy below fixes this for every query:
+
+```sql
+CREATE POLICY chunk_access ON chunks FOR SELECT TO rag_app
+USING (
+    clearance_level = 0
+    OR (department = ANY (string_to_array(current_setting('app.departments', true), ','))
+        AND clearance_level <= NULLIF(current_setting('app.clearance', true), '')::smallint)
+);
+```
+
+**After: the same search, now filtered by Postgres** (`q=leave`, `k=10`):
+
+| User | Token claims | Results |
+|---|---|---|
+| alice | `hr`, clearance 1 | HR Leave Policy ×2, Q3 Earnings ×2 (public). All 4 chunks she is allowed to see, and nothing else. |
+| ceo | `hr, finance, engineering, qa`, clearance 3 | 10 chunks across all four departments, including the acquisition memo and credential rotation |
+| nobody | no departments | Q3 Earnings ×2 only (default deny: public chunks) |
+
+How a request gets there: the controller turns the verified JWT into a `UserAccess(departments, clearance)`. `SearchService` runs each query inside a short transaction that first executes `SET LOCAL ROLE rag_app` and `set_config('app.departments' / 'app.clearance', ?, true)`. The search SQL itself has no access filter at all, which is the point. Embedding and reranking run outside the transaction, so no DB connection is held during model calls.
+
 ### PII redaction
 
 The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) contains fake SSNs, emails and phone numbers. They are stored as `[REDACTED_SSN]`, `[REDACTED_EMAIL]` and `[REDACTED_PHONE]`. The sample also contains **known gaps on purpose**: names, a test card number and an SSN without dashes. That documents what a regex redactor cannot catch and why an NER-based redactor is the next step.
@@ -251,14 +300,16 @@ The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) conta
 ```
 src/main/java/com/ai/secure_hybrid_rag/
 ├── controller/   HybridRagController (upload), SearchController (mode switch + validation)
-├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid)
+├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid; each query runs as rag_app with the caller's claims)
 ├── search/       RetrievedChunk, RrfFusion, Reranker, TeiReranker, PassThroughReranker
-├── config/       RerankConfig (picks TEI or pass-through from rag.rerank.enabled)
+├── config/       RerankConfig (TEI or pass-through), SecurityConfig (JWT resource server, HS256 decoder)
+├── security/     UserAccess (JWT claims → departments + clearance)
 ├── guardrails/   PiiRedactor, RegexPiiRedactor
 └── ingestion/    JPA entities and repositories
-src/main/resources/db/migration/   V1..V5 Flyway migrations (V5 = tsvector column + GIN index)
+src/main/resources/db/migration/   V1..V6 Flyway migrations (V5 = tsvector + GIN, V6 = rag_app role + RLS policy)
 samples/                           Fictional company documents + manifest
 eval/                              Python retrieval eval: questions.yaml, evaluate.py, results/
+scripts/                           Dev tools: mint_token.py (local JWTs, dev only)
 ```
 
 ---
@@ -279,7 +330,7 @@ eval/                              Python retrieval eval: questions.yaml, evalua
 ## Roadmap details
 
 - **4b: Evaluation (done; next: OR-style keyword query, candidate pool and chunk size experiments).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
-- **5: Access control.** JWT (Keycloak) roles mapped to department and clearance. Per-request Postgres session settings plus **row-level security policies** on `chunks`. An audit log of which chunk ids each user retrieved.
+- **5: Access control (in progress).** Done: JWT resource server, dev token script, V6 `rag_app` role + RLS policy, claims passed to Postgres per request. Next: keep HNSW returning k rows under RLS (`hnsw.iterative_scan`), audit log. Originally planned as: JWT (Keycloak) roles mapped to department and clearance. Per-request Postgres session settings plus **row-level security policies** on `chunks`. An audit log of which chunk ids each user retrieved.
 - **6: Answers.** `POST /api/ask` sends the retrieved chunks to Claude via Spring AI `ChatClient` and returns the answer with chunk citations. Prompt-injection and output-PII guardrails as advisors, a reranker-score cutoff for "not found", and OpenTelemetry traces into Langfuse (latency, tokens, cost per step).
 - **7: Integration tests** with Testcontainers, including "an HR employee can never retrieve finance clearance-2 chunks" for every search mode.
 - **9: Live demo** on GCP: Cloud Run, Cloud SQL with pgvector, Artifact Registry, Secret Manager, all in Terraform, with demo users per role and a budget alert.

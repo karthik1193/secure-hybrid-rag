@@ -16,6 +16,8 @@ spring:
       embedding:
         options:
           model: nomic-embed-text   # 768 dims, must match vector(768) in V3
+  config:
+    import: optional:file:.env[.properties]
 
 management:
   endpoint:
@@ -35,3 +37,5 @@ rag:
     base-url: http://localhost:8081
     connect-timeout: 2s
     read-timeout: 5s
+  jwt:
+    secret: ${RAG_JWT_SECRET}

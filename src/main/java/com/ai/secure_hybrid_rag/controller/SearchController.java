@@ -1,8 +1,11 @@
 package com.ai.secure_hybrid_rag.controller;
 
 import com.ai.secure_hybrid_rag.search.RetrievedChunk;
+import com.ai.secure_hybrid_rag.security.UserAccess;
 import com.ai.secure_hybrid_rag.service.SearchService;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -30,8 +33,10 @@ public class SearchController {
             @RequestParam(defaultValue = "5") int k,
             @RequestParam(defaultValue = "vector") String mode,
             // Only used by mode=hybrid. rerank=false returns the RRF order, so the eval can compare both.
-            @RequestParam(defaultValue = "true") boolean rerank) {
+            @RequestParam(defaultValue = "true") boolean rerank,
+            @AuthenticationPrincipal Jwt jwt) {
 
+        UserAccess user =  UserAccess.from(jwt);
         String query = q.trim();
         if (query.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "q must not be blank");
@@ -46,9 +51,9 @@ public class SearchController {
         }
 
         return switch (mode) {
-            case "vector" -> searchService.search(query, k);
-            case "keyword" ->  searchService.keywordSearch(query, k);
-            case "hybrid" -> searchService.hybridSearch(query, k, rerank);
+            case "vector" -> searchService.search(query, k, user);
+            case "keyword" ->  searchService.keywordSearch(query, k, user);
+            case "hybrid" -> searchService.hybridSearch(query, k, rerank, user);
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "mode must be one of: vector, keyword or hybrid");
         };
     }
