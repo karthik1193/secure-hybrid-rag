@@ -9,12 +9,15 @@ reports recall@k and MRR per mode, overall and per question type.
 Usage (app running on :8080, reranker started with --profile rerank and
 rag.rerank.enabled=true):
 
+  export RAG_TOKEN=$(python scripts/mint_token.py --sub eval \
+      --departments hr,finance,engineering,qa --clearance 3 --ttl 7200)
   python evaluate.py
   python evaluate.py --base-url http://localhost:8080 --k 5 --show-misses
 """
 
 import argparse
 import datetime as dt
+import os
 import re
 import statistics
 import sys
@@ -66,8 +69,10 @@ def looks_like_rrf(chunks):
     return bool(scores) and all(0 < s <= MAX_RRF_SCORE + 1e-9 for s in scores)
 
 
-def evaluate(base_url, questions, k):
+def evaluate(base_url, questions, k, token):
     session = requests.Session()
+    # /api/search needs a JWT. Use a token that can see every department, or RLS hides answers.
+    session.headers["Authorization"] = f"Bearer {token}"
     results = {}  # mode -> list of {id, type, rank, ms}
     warnings = []
 
@@ -138,12 +143,21 @@ def main():
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--questions", type=Path, default=HERE / "questions.yaml")
     parser.add_argument("--out", type=Path, default=HERE / "results" / "latest.md")
+    parser.add_argument("--token", default=os.environ.get("RAG_TOKEN"),
+                        help="JWT for /api/search (default: $RAG_TOKEN)")
     parser.add_argument("--show-misses", action="store_true", help="list questions no mode found")
     args = parser.parse_args()
 
+    if not args.token:
+        sys.exit("No token. Set RAG_TOKEN or pass --token (see scripts/mint_token.py).")
+
     questions = yaml.safe_load(args.questions.read_text())["questions"]
     try:
-        results, warnings = evaluate(args.base_url.rstrip("/"), questions, args.k)
+        results, warnings = evaluate(args.base_url.rstrip("/"), questions, args.k, args.token)
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 401:
+            sys.exit("401 Unauthorized: the token is missing, expired or signed with a different secret.")
+        sys.exit(f"Search request failed: {e}")
     except requests.RequestException as e:
         sys.exit(f"Search request failed: {e}\nIs the app running at {args.base_url}?")
 
