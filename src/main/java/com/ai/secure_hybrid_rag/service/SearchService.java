@@ -100,6 +100,7 @@ public class SearchService {
     private <T> T withAccess(UserAccess user, Supplier<T> query) {
         return tx.execute(status -> {
             jdbcTemplate.execute("SET LOCAL ROLE rag_app");
+            jdbcTemplate.execute("SET LOCAL hnsw.iterative_scan = strict_order");
             jdbcTemplate.queryForList(
                     "SELECT set_config('app.departments', ?, true), set_config('app.clearance', ?, true)",
                     String.join(",", user.departments()),

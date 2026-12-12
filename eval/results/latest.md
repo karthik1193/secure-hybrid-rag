@@ -1,13 +1,13 @@
 ## Retrieval eval, 18 questions, k=5
 
-Run 2026-12-07 23:39. 6 paraphrase, 6 exact, 6 mixed.
+Run 2026-12-12 17:15. 6 paraphrase, 6 exact, 6 mixed.
 
 | Mode | Recall@5 | MRR | MRR paraphrase | MRR exact | MRR mixed | Median latency |
 |---|---|---|---|---|---|---|
-| vector | 1.00 | 0.824 | 0.833 | 0.722 | 0.917 | 56 ms |
-| keyword | 0.39 | 0.389 | 0.000 | 0.833 | 0.333 | 2 ms |
-| hybrid (RRF) | 1.00 | 0.889 | 0.833 | 0.917 | 0.917 | 49 ms |
-| hybrid + rerank | 0.94 | 0.907 | 0.722 | 1.000 | 1.000 | 1830 ms |
+| vector | 1.00 | 0.824 | 0.833 | 0.722 | 0.917 | 54 ms |
+| keyword | 0.39 | 0.389 | 0.000 | 0.833 | 0.333 | 5 ms |
+| hybrid (RRF) | 1.00 | 0.889 | 0.833 | 0.917 | 0.917 | 52 ms |
+| hybrid + rerank | 0.94 | 0.907 | 0.722 | 1.000 | 1.000 | 2088 ms |
 
 Rank of the first relevant chunk per question (- = not in top k):
 

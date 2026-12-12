@@ -2,6 +2,7 @@ package com.ai.secure_hybrid_rag.controller;
 
 import com.ai.secure_hybrid_rag.search.RetrievedChunk;
 import com.ai.secure_hybrid_rag.security.UserAccess;
+import com.ai.secure_hybrid_rag.service.AuditService;
 import com.ai.secure_hybrid_rag.service.SearchService;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -22,9 +23,11 @@ public class SearchController {
     private static final int MAX_QUERY_LENGTH = 1000;
 
     private final SearchService searchService;
+    private final AuditService auditService;
 
-    public SearchController(SearchService searchService) {
+    public SearchController(SearchService searchService, AuditService auditService) {
         this.searchService = searchService;
+        this.auditService = auditService;
     }
 
     @GetMapping
@@ -50,11 +53,13 @@ public class SearchController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "k must be between 1 and " + MAX_K);
         }
 
-        return switch (mode) {
+        List<RetrievedChunk> results = switch (mode) {
             case "vector" -> searchService.search(query, k, user);
             case "keyword" ->  searchService.keywordSearch(query, k, user);
             case "hybrid" -> searchService.hybridSearch(query, k, rerank, user);
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "mode must be one of: vector, keyword or hybrid");
         };
+        auditService.record(user, mode, results);
+        return results;
     }
 }

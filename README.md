@@ -22,12 +22,12 @@ This project is a production-shaped answer to both, built phase by phase.
 | 3 | Local embeddings (nomic-embed-text), HNSW index, PII redaction, structured logs, vector search | ✅ Done |
 | 4 | Keyword search (Postgres full-text + GIN), Reciprocal Rank Fusion, cross-encoder reranking | ✅ Done |
 | 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
-| 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | 🚧 In progress: JWT auth + RLS enforced on every search; HNSW tuning and audit log next |
+| 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | ✅ Done |
 | 6 | Grounded answers with citations (Spring AI `ChatClient` + Claude), guardrails, OpenTelemetry → Langfuse | 📋 Planned |
 | 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
 | 8 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
 
-> **Access control is enforced by Postgres:** every search runs as the `rag_app` role with the caller's JWT claims, and a row-level security policy hides chunks outside their departments or above their clearance. See the [before/after example](#why-access-control-matters). Still to do in phase 5: HNSW tuning under RLS and a retrieval audit log.
+> **Access control is enforced by Postgres:** every search runs as the `rag_app` role with the caller's JWT claims, and a row-level security policy hides chunks outside their departments or above their clearance. See the [before/after example](#why-access-control-matters). Every search is recorded in an append-style audit table (who, when, mode, chunk ids).
 
 ---
 
@@ -87,6 +87,8 @@ flowchart LR
 | **Access control in the database (phase 5), not in Java** | A `WHERE department = ?` in application code is one forgotten filter away from a leak. RLS applies to every query, including ones written later. |
 | **Separate `rag_app` role, switched per transaction** | Superusers and table owners bypass RLS. Searches run `SET LOCAL ROLE rag_app` plus `set_config('app.departments' / 'app.clearance', ..., true)` inside one transaction, so the values cannot leak to the next request on a pooled connection. The role is `NOLOGIN`: there is no extra password to manage. |
 | **Default deny** | The policy reads settings with `current_setting(..., true)`, which is NULL when unset, so a request that sets nothing sees only public (clearance 0) chunks. |
+| **`hnsw.iterative_scan = strict_order` under RLS** | HNSW collects `ef_search` (40) nearest candidates and RLS filters afterwards, so a user who can see little could silently get fewer than k results. Iterative scans keep walking the graph until k visible rows are found (capped by `hnsw.max_scan_tuples`). No extra cost when the first batch is enough. |
+| **Retrieval audit log, fail closed** | `retrieval_audit` stores the user's `sub`, time, mode and the returned chunk ids, never the query text or content. It is written as the app user, outside the `rag_app` transaction, and `rag_app` has no rights on it. If the insert fails the request fails: no results without an audit record (unlike the reranker, which fails open). |
 | **Access rule comes from the signed token, never the request** | `departments` and `clearance` are JWT claims. A `?clearance=3` parameter would let anyone read everything. |
 | **HS256 locally, RS256 later** | One shared secret is fine while the same party signs and verifies. With a real identity provider (Keycloak), the app verifies with a public key and can never mint tokens itself; only the `JwtDecoder` bean changes. The algorithm is pinned to avoid JWT "alg confusion" attacks. |
 | **Schema changes as Flyway migrations, expand → backfill → contract** | Example: the embedding column was added nullable (V3), every chunk was re-embedded, then `SET NOT NULL` (V4). |
@@ -229,7 +231,8 @@ RRF scores for #1 and #2 differ by about 0.016. The cross-encoder puts one clear
 
 ```bash
 # app running on :8080, reranker up (--profile rerank) and rag.rerank.enabled=true
-# note: /api/search now needs a JWT; evaluate.py token support is pending (phase 5)
+# /api/search needs a JWT: evaluate as a user who can see every department
+export RAG_TOKEN=$(python ../scripts/mint_token.py --sub eval --departments hr,finance,engineering,qa --clearance 3 --ttl 7200)
 cd eval
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -243,7 +246,7 @@ python evaluate.py --show-misses      # writes eval/results/latest.md
 | hybrid (RRF) | 1.00 | 0.889 | 0.833 | 0.917 | 0.917 | 49 ms |
 | hybrid + rerank | 0.94 | **0.907** | 0.722 | **1.000** | **1.000** | 1830 ms |
 
-Measured 2026-12-07 on a MacBook Air (CPU only), k=5. Full per-question ranks: [`eval/results/latest.md`](eval/results/latest.md).
+Measured 2026-12-07 on a MacBook Air (CPU only), k=5. Full per-question ranks: [`eval/results/latest.md`](eval/results/latest.md). Re-run on 2026-12-12 after phase 5 (RLS, iterative scan, audit log) with a full-access token: identical ranks and scores, vector median 54 ms. Access control added no measurable cost.
 
 What the numbers show:
 
@@ -289,6 +292,16 @@ USING (
 
 How a request gets there: the controller turns the verified JWT into a `UserAccess(departments, clearance)`. `SearchService` runs each query inside a short transaction that first executes `SET LOCAL ROLE rag_app` and `set_config('app.departments' / 'app.clearance', ?, true)`. The search SQL itself has no access filter at all, which is the point. Embedding and reranking run outside the transaction, so no DB connection is held during model calls.
 
+**Audit trail.** Each of those searches left a row in `retrieval_audit`:
+
+| id | user_sub | mode | chunks returned |
+|---|---|---|---|
+| 1 | alice | vector | 4 |
+| 2 | ceo | vector | 10 |
+| 3 | ceo | hybrid | 10 |
+
+So "who has been shown the acquisition memo?" is one query: join `retrieval_audit` to `chunks` on `c.id = ANY(chunk_ids)`.
+
 ### PII redaction
 
 The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) contains fake SSNs, emails and phone numbers. They are stored as `[REDACTED_SSN]`, `[REDACTED_EMAIL]` and `[REDACTED_PHONE]`. The sample also contains **known gaps on purpose**: names, a test card number and an SSN without dashes. That documents what a regex redactor cannot catch and why an NER-based redactor is the next step.
@@ -300,13 +313,13 @@ The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) conta
 ```
 src/main/java/com/ai/secure_hybrid_rag/
 ├── controller/   HybridRagController (upload), SearchController (mode switch + validation)
-├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid; each query runs as rag_app with the caller's claims)
+├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid; each query runs as rag_app with the caller's claims), AuditService
 ├── search/       RetrievedChunk, RrfFusion, Reranker, TeiReranker, PassThroughReranker
 ├── config/       RerankConfig (TEI or pass-through), SecurityConfig (JWT resource server, HS256 decoder)
 ├── security/     UserAccess (JWT claims → departments + clearance)
 ├── guardrails/   PiiRedactor, RegexPiiRedactor
 └── ingestion/    JPA entities and repositories
-src/main/resources/db/migration/   V1..V6 Flyway migrations (V5 = tsvector + GIN, V6 = rag_app role + RLS policy)
+src/main/resources/db/migration/   V1..V7 Flyway migrations (V5 = tsvector + GIN, V6 = rag_app role + RLS policy, V7 = retrieval_audit)
 samples/                           Fictional company documents + manifest
 eval/                              Python retrieval eval: questions.yaml, evaluate.py, results/
 scripts/                           Dev tools: mint_token.py (local JWTs, dev only)
@@ -330,7 +343,7 @@ scripts/                           Dev tools: mint_token.py (local JWTs, dev onl
 ## Roadmap details
 
 - **4b: Evaluation (done; next: OR-style keyword query, candidate pool and chunk size experiments).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
-- **5: Access control (in progress).** Done: JWT resource server, dev token script, V6 `rag_app` role + RLS policy, claims passed to Postgres per request. Next: keep HNSW returning k rows under RLS (`hnsw.iterative_scan`), audit log. Originally planned as: JWT (Keycloak) roles mapped to department and clearance. Per-request Postgres session settings plus **row-level security policies** on `chunks`. An audit log of which chunk ids each user retrieved.
+- **5: Access control (done).** JWT resource server with a dev token script, V6 `rag_app` role + RLS policy, claims passed to Postgres per request, `hnsw.iterative_scan` so RLS never silently shortens results, and a V7 retrieval audit log. Next for this area: swap the HS256 dev setup for Keycloak (RS256) in the GCP demo.
 - **6: Answers.** `POST /api/ask` sends the retrieved chunks to Claude via Spring AI `ChatClient` and returns the answer with chunk citations. Prompt-injection and output-PII guardrails as advisors, a reranker-score cutoff for "not found", and OpenTelemetry traces into Langfuse (latency, tokens, cost per step).
 - **7: Integration tests** with Testcontainers, including "an HR employee can never retrieve finance clearance-2 chunks" for every search mode.
 - **9: Live demo** on GCP: Cloud Run, Cloud SQL with pgvector, Artifact Registry, Secret Manager, all in Terraform, with demo users per role and a budget alert.
