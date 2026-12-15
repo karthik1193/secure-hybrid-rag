@@ -15,7 +15,20 @@ spring:
       base-url: http://localhost:11434
       embedding:
         options:
-          model: nomic-embed-text   # 768 dims, must match vector(768) in V3
+          model: nomic-embed-text
+      chat:
+        options:
+          model: qwen2.5:3b
+          temperature: 0.1
+    model:
+      chat: ollama
+      embedding: ollama
+    anthropic:
+      api-key: ${ANTHROPIC_API_KEY:}   # empty default: no key needed while chat=ollama
+      chat:
+        options:
+          model: claude-haiku-5-5
+          max-tokens: 500
   config:
     import: optional:file:.env[.properties]
 
@@ -39,3 +52,6 @@ rag:
     read-timeout: 5s
   jwt:
     secret: ${RAG_JWT_SECRET}
+  ask:
+    # Top rerank score below this -> "not found" without an LLM call. Relevant ~ +1, unrelated < -7.
+    min-score: -3.0
