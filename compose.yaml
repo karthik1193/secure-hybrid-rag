@@ -27,6 +27,14 @@ services:
       - reranker_models:/data        # cache the model between restarts
     profiles: [ "rerank" ]
 
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    profiles: [ "tracing" ]
+    ports:
+      - "16686:16686"   # UI
+      - "4318:4318"     # OTLP over HTTP (the app sends spans here)
+    restart: unless-stopped
+
 volumes:
   pgdata:
   ollama_models:

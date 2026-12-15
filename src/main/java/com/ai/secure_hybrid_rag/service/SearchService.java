@@ -4,6 +4,8 @@ import com.ai.secure_hybrid_rag.search.Reranker;
 import com.ai.secure_hybrid_rag.search.RetrievedChunk;
 import com.ai.secure_hybrid_rag.search.RrfFusion;
 import com.ai.secure_hybrid_rag.security.UserAccess;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -23,12 +25,15 @@ public class SearchService {
     private static final int RERANK_CANDIDATES = 10;
     private final Reranker reranker;
     private final TransactionTemplate tx;
+    private final ObservationRegistry observationRegistry;
 
-    public SearchService(EmbeddingModel embeddingModel, JdbcTemplate jdbcTemplate, Reranker reranker, TransactionTemplate tx) {
+    public SearchService(EmbeddingModel embeddingModel, JdbcTemplate jdbcTemplate,
+                         Reranker reranker, TransactionTemplate tx, ObservationRegistry observationRegistry) {
         this.embeddingModel =  embeddingModel;
         this.jdbcTemplate = jdbcTemplate;
         this.reranker = reranker;
         this.tx = tx;
+        this.observationRegistry = observationRegistry;
     }
 
     public List<RetrievedChunk> search(String query, int k, UserAccess user) {
@@ -86,7 +91,14 @@ public class SearchService {
             return RrfFusion.fuse(v, kw, k);                        // plain RRF, no cross-encoder
         }
         List<RetrievedChunk> fused = RrfFusion.fuse(v, kw, RERANK_CANDIDATES);
-        return reranker.rerank(query, fused, k);
+
+        // Wrap rerank in a named tracing span ("rag.rerank") so it shows up clearly in Jaeger,
+        // even when no HTTP call happens (PassThroughReranker) or TEI fails open.
+        // observe() times the call, records errors, and returns the reranked list unchanged.
+        // "candidates" = how many fused chunks were sent to the cross-encoder (low cardinality: safe for metrics).
+        return Observation.createNotStarted("rag.rerank", observationRegistry)
+                .lowCardinalityKeyValue("candidates", String.valueOf(fused.size()))
+                .observe(() -> reranker.rerank(query, fused, k));
     }
 
     private static String toPgVector(float[] v) {
