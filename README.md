@@ -1,6 +1,6 @@
 # Secure Hybrid RAG
 
-**Enterprise document search with hybrid retrieval, cross-encoder reranking, PII redaction and role-based access control enforced in the database (in progress).**
+**Enterprise document Q&A with hybrid retrieval, cross-encoder reranking, PII redaction, role-based access control enforced in the database, and grounded LLM answers with citations (in progress).**
 
 Built with Java 21, Spring Boot 4, Spring AI, PostgreSQL + pgvector, and local models via Ollama and Hugging Face TEI.
 
@@ -23,7 +23,7 @@ This project is a production-shaped answer to both, built phase by phase.
 | 4 | Keyword search (Postgres full-text + GIN), Reciprocal Rank Fusion, cross-encoder reranking | ✅ Done |
 | 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
 | 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | ✅ Done |
-| 6 | Grounded answers with citations (Spring AI `ChatClient` + Claude), guardrails, OpenTelemetry → Langfuse | 📋 Planned |
+| 6 | Grounded answers with citations (Spring AI `ChatClient`), retrieval gate, input/output guardrails, OpenTelemetry tracing | ✅ Done (Langfuse export next) |
 | 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
 | 8 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
 
@@ -58,7 +58,22 @@ flowchart LR
     DB --- K
 ```
 
-**Planned (phases 5 and 6):** the database connection carries the caller's roles, and Postgres row-level security drops chunks above their clearance *before* ranking. The top chunks then go to an LLM, which answers with citations.
+Every database read runs as the `rag_app` role with the caller's JWT claims, so Postgres row-level security drops chunks outside their access *before* ranking.
+
+```mermaid
+flowchart LR
+    subgraph Answering["Answering: POST /api/ask"]
+        Q2[Question + JWT] --> IG{Input guard<br/>injection phrases}
+        IG -- suspicious --> B[400 + audit 'ask-blocked']
+        IG -- ok --> H[Hybrid search + rerank<br/>top 5, RLS applied]
+        H --> G{Top rerank score<br/>≥ min-score?}
+        G -- no --> NF[Not found<br/>no LLM call<br/>audit 'ask-no-llm']
+        G -- yes --> LLM["ChatClient<br/>numbered context [1]..[n]"]
+        LLM --> OG{Output guard<br/>valid citations?}
+        OG -- no --> NF2[Not found]
+        OG -- yes --> A[Answer + cited chunks only<br/>audit 'ask']
+    end
+```
 
 ---
 
@@ -78,7 +93,7 @@ flowchart LR
 | Decision | Why |
 |---|---|
 | **Redact PII before chunking and embedding** | Once text is embedded, PII lives in vectors, logs and backups. Redacting at the entry point means nothing downstream ever sees it. `PiiRedactor` is an interface, so the regex implementation can be swapped for Presidio or Cloud DLP. |
-| **Local embeddings and reranker (Ollama, TEI)** | These touch every document. Running them locally means raw documents never leave our infrastructure. Only the LLM (phase 6) will be hosted, and it sees just a few permitted, redacted chunks per question. |
+| **Local embeddings and reranker (Ollama, TEI)** | These touch every document. Running them locally means raw documents never leave our infrastructure. The chat model is local too by default (`qwen2.5:3b` via Ollama); switching to a hosted model such as Claude is one property (`spring.ai.model.chat`), and it would only ever see a few permitted, redacted chunks per question. |
 | **Hybrid retrieval instead of vectors only** | Vectors find meaning, keywords find exact terms. RRF merges them by rank, so their incompatible score scales never need normalising. |
 | **Keyword index as a generated column** | `content_tsv` is `GENERATED ALWAYS AS (to_tsvector('english', content)) STORED`, so Postgres stems each chunk once at write time and keeps it in sync. Searches only stem the question. |
 | **Two candidate sizes** | Each retriever returns 20 candidates (cheap DB queries), but only the fused top 10 go to the reranker (one model pass per chunk). This halved rerank latency on a laptop CPU, from about 4 s to about 2 s. |
@@ -91,6 +106,13 @@ flowchart LR
 | **Retrieval audit log, fail closed** | `retrieval_audit` stores the user's `sub`, time, mode and the returned chunk ids, never the query text or content. It is written as the app user, outside the `rag_app` transaction, and `rag_app` has no rights on it. If the insert fails the request fails: no results without an audit record (unlike the reranker, which fails open). |
 | **Access rule comes from the signed token, never the request** | `departments` and `clearance` are JWT claims. A `?clearance=3` parameter would let anyone read everything. |
 | **HS256 locally, RS256 later** | One shared secret is fine while the same party signs and verifies. With a real identity provider (Keycloak), the app verifies with a public key and can never mint tokens itself; only the `JwtDecoder` bean changes. The algorithm is pinned to avoid JWT "alg confusion" attacks. |
+| **LLM sees only chunks RLS already allowed** | `/api/ask` reuses the same RLS-filtered hybrid search. Even a successful prompt injection can only misuse text the user was allowed to read; it can never reach another department's chunks. |
+| **Retrieval gate before the LLM** | If the best rerank score is below `rag.ask.min-score`, the API answers "not found" without calling the model: faster, free, and nothing to hallucinate from. The threshold (−4.5) was chosen from measured scores, not guessed (see [results](#grounded-answers-phase-6)). If the reranker fails open, scores are RRF-sized, the gate never fires, and the prompt-based refusal takes over: it degrades, it never blocks good answers. |
+| **Numbered context, cited chunks only** | Chunks go to the model as `[1]..[n]`; the response returns only the chunks the answer actually cites, so every claim can be checked against its source. |
+| **Output guard fails closed** | An answer is accepted only if it is the exact "not found" sentence or cites at least one valid `[n]`. An uncited claim or a citation like `[7]` when 4 chunks were sent becomes "not found". A refusal is better than an unsupported answer. |
+| **Input guard is a tripwire, not the boundary** | A regex check for obvious injection phrases ("ignore previous instructions", "system prompt") runs before any retrieval, returns `400` and leaves an `ask-blocked` audit row. Rephrasing gets past regexes, which is fine: RLS is the security boundary. `InputGuard` is an interface so a classifier (e.g. Llama Guard) can replace it. |
+| **Audit what the LLM saw** | `/api/ask` audits every retrieved chunk, not just the cited ones, with modes `ask` (sent to the model), `ask-no-llm` (gate answered) and `ask-blocked`. Only `ask` rows mean data reached a model. |
+| **Vendor-neutral tracing (OpenTelemetry)** | The app exports OTLP; locally to Jaeger, on GCP to Cloud Trace via a collector sidecar, optionally also to Langfuse. Spring AI's prompt/completion logging stays off, so traces hold timings and token counts, not document text. |
 | **Schema changes as Flyway migrations, expand → backfill → contract** | Example: the embedding column was added nullable (V3), every chunk was re-embedded, then `SET NOT NULL` (V4). |
 | **Structured JSON logs with ids, counts and timings, never content** | Logs are the most common accidental PII leak. Search and rerank logs record sizes and durations, never the query or chunk text. |
 
@@ -100,11 +122,11 @@ flowchart LR
 
 - **Java 21**, **Spring Boot 4.2** (MVC), **Spring AI 2.1**
 - **PostgreSQL 16 + pgvector**: `vector(768)` with an HNSW index (cosine), plus a generated `tsvector` column with a GIN index
-- **Ollama** with `nomic-embed-text` (768-dim embeddings)
+- **Ollama** with `nomic-embed-text` (768-dim embeddings) and `qwen2.5:3b` (local chat model; Claude switchable by config)
 - **Hugging Face Text Embeddings Inference (TEI)** with `BAAI/bge-reranker-base` (optional cross-encoder)
 - **Flyway** migrations, **Hibernate** with `hibernate-vector`, Spring `RestClient`
 - **Docker Compose**, started automatically by `spring-boot-docker-compose`; **Testcontainers** for tests
-- ECS-format **structured JSON logging**
+- ECS-format **structured JSON logging**; **OpenTelemetry** tracing (Micrometer bridge, OTLP) viewed in **Jaeger**
 
 ---
 
@@ -119,6 +141,7 @@ cd secure-hybrid-rag
 # Start Postgres + Ollama and pull the embedding model (first time only)
 docker compose up -d
 docker compose exec ollama ollama pull nomic-embed-text
+docker compose exec ollama ollama pull qwen2.5:3b      # local chat model for /api/ask
 
 # Create a local JWT signing secret (git-ignored; the app reads it via spring.config.import)
 printf 'RAG_JWT_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
@@ -171,6 +194,23 @@ rag:
 
 With `enabled: true`, `mode=hybrid` reranks the fused top 10. If the container is stopped, search still works and logs one warning.
 
+**Ask a question:**
+
+```bash
+curl -X POST http://localhost:8080/api/ask -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" -d '{"question":"How many PTO days do I get?"}'
+```
+
+> Docker Desktop needs about **8 GB** of memory for Postgres, Ollama (embeddings + chat) and the reranker together. With ~4 GB the reranker container gets OOM-killed (exit 137) and search silently falls back to RRF order.
+
+### Optional: tracing with Jaeger
+
+```bash
+docker compose --profile tracing up -d jaeger    # UI on http://localhost:16686, OTLP on :4318
+```
+
+The app exports every request as an OpenTelemetry trace (HTTP, security, embedding, each SQL statement including the RLS setup, the reranker call, the chat call with token counts). Pick service `secure-hybrid-rag` in the Jaeger UI.
+
 ---
 
 ## API
@@ -179,6 +219,7 @@ With `enabled: true`, `mode=hybrid` reranks the fused top 10. If the container i
 |---|---|---|
 | `POST` | `/api/documents` | Multipart upload: `file` (PDF), `title`, `department`, `clearanceLevel` (0–3). Returns `201` with the document id and chunk count. Returns `422` if the PDF has no extractable text. |
 | `GET` | `/api/search` | `q` (required, max 1000 chars), `k` (1–20, default 5), `mode` (`vector` \| `keyword` \| `hybrid`, default `vector`), `rerank` (hybrid only, default `true`; `false` returns the plain RRF order). Unknown modes return `400`. |
+| `POST` | `/api/ask` | JSON `{"question": "..."}` (max 1000 chars). Returns `{"answer", "citations": [{"n", "chunkId", "title", "chunkIndex"}]}` with only the cited chunks. Answers "I can't find that in the documents you have access to." when retrieval is weak or the answer is not grounded. Returns `400` for blank questions or obvious prompt-injection attempts. |
 | `GET` | `/actuator/health` | Health check with database details. No token needed. |
 
 All `/api/**` endpoints require `Authorization: Bearer <JWT>`; without a valid token they return `401` with the reason in the `WWW-Authenticate` header. Token claims: `sub`, `departments` (list, e.g. `["hr"]`), `clearance` (0–3), `exp`.
@@ -302,6 +343,40 @@ How a request gets there: the controller turns the verified JWT into a `UserAcce
 
 So "who has been shown the acquisition memo?" is one query: join `retrieval_audit` to `chunks` on `c.id = ANY(chunk_ids)`.
 
+### Grounded answers (phase 6)
+
+**Same question, different answer by role.** `POST /api/ask` with `"What is the Project Juniper purchase price?"`:
+
+| User | Answer | Citations |
+|---|---|---|
+| alice (`hr`, clearance 1) | "I can't find that in the documents you have access to." | none |
+| ceo (all departments, clearance 3) | "The Project Juniper purchase price is $31 million. [1]" | Finance Acquisition Memo, chunk 0 |
+
+The prompt never mentions access rules. alice's model call simply never received the acquisition memo, because RLS removed it during retrieval.
+
+**Choosing the "not found" threshold from data.** Top rerank score for alice, per question:
+
+| Question | Top chunk | Score |
+|---|---|---|
+| How many PTO days do I get? (answerable) | HR Leave Policy, chunk 0 | −3.51 |
+| Project Juniper purchase price? (not visible to her) | Q3 Earnings, chunk 1 | −5.08 |
+
+A first guess of −3.0 wrongly blocked the PTO question: cross-encoder scores rank well, but their absolute values are not probabilities. The threshold is now **−4.5**, closer to the irrelevant side, because wrongly blocking a real question costs more than one extra LLM call (the prompt and output guard still refuse). With only a 1.6-point gap the threshold is a latency/cost optimisation, not the hallucination defence. Next step: tune it on the eval set plus unanswerable questions.
+
+With the gate, alice's Juniper question returns in about 2 s (retrieval + rerank only) instead of waiting for the model.
+
+**Tracing found the real bottleneck.** One `/api/ask` trace on the laptop, as exported to Jaeger:
+
+| Span | Time |
+|---|---|
+| JWT validation + authorization | ~80 ms |
+| Embedding (Ollama) | 9.0 s |
+| 2 × RLS transaction (`SET LOCAL ROLE`, `set_config`, search) | ~0.6 s |
+| Chat `qwen2.5:3b` (Ollama) | 75.4 s |
+| Audit insert | 0.2 s |
+
+Retrieval and access control cost well under a second; the model calls dominated, and were far slower than in isolation (chat took 12 s in a standalone test). The cause was memory pressure in a ~4 GB Docker VM shared by Ollama, the reranker and Jaeger, the same pressure that OOM-killed the reranker. The trace also showed the reranker call was missing, because its `RestClient` was built manually; using Spring's injected `RestClient.Builder` made it traced.
+
 ### PII redaction
 
 The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) contains fake SSNs, emails and phone numbers. They are stored as `[REDACTED_SSN]`, `[REDACTED_EMAIL]` and `[REDACTED_PHONE]`. The sample also contains **known gaps on purpose**: names, a test card number and an SSN without dashes. That documents what a regex redactor cannot catch and why an NER-based redactor is the next step.
@@ -312,12 +387,13 @@ The fictional [`hr-employee-records.pdf`](samples/hr-employee-records.pdf) conta
 
 ```
 src/main/java/com/ai/secure_hybrid_rag/
-├── controller/   HybridRagController (upload), SearchController (mode switch + validation)
-├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid; each query runs as rag_app with the caller's claims), AuditService
+├── controller/   HybridRagController (upload), SearchController (mode switch + validation), AskController
+├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid; each query runs as rag_app with the caller's claims), AskService (guards, gate, ChatClient, citations), AuditService
+├── ask/          AskRequest, AskResponse, Citation
 ├── search/       RetrievedChunk, RrfFusion, Reranker, TeiReranker, PassThroughReranker
 ├── config/       RerankConfig (TEI or pass-through), SecurityConfig (JWT resource server, HS256 decoder)
 ├── security/     UserAccess (JWT claims → departments + clearance)
-├── guardrails/   PiiRedactor, RegexPiiRedactor
+├── guardrails/   PiiRedactor, RegexPiiRedactor, InputGuard, RegexInputGuard
 └── ingestion/    JPA entities and repositories
 src/main/resources/db/migration/   V1..V7 Flyway migrations (V5 = tsvector + GIN, V6 = rag_app role + RLS policy, V7 = retrieval_audit)
 samples/                           Fictional company documents + manifest
@@ -344,7 +420,7 @@ scripts/                           Dev tools: mint_token.py (local JWTs, dev onl
 
 - **4b: Evaluation (done; next: OR-style keyword query, candidate pool and chunk size experiments).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
 - **5: Access control (done).** JWT resource server with a dev token script, V6 `rag_app` role + RLS policy, claims passed to Postgres per request, `hnsw.iterative_scan` so RLS never silently shortens results, and a V7 retrieval audit log. Next for this area: swap the HS256 dev setup for Keycloak (RS256) in the GCP demo.
-- **6: Answers.** `POST /api/ask` sends the retrieved chunks to Claude via Spring AI `ChatClient` and returns the answer with chunk citations. Prompt-injection and output-PII guardrails as advisors, a reranker-score cutoff for "not found", and OpenTelemetry traces into Langfuse (latency, tokens, cost per step).
+- **6: Answers (done).** `POST /api/ask` with Spring AI `ChatClient` (local `qwen2.5:3b`, Claude switchable), numbered citations returning only cited chunks, a reranker-score gate for "not found", input and output guardrails, audit modes, and OpenTelemetry traces in Jaeger. Next for this area: export traces to Langfuse (tokens and cost per step), tag traces with outcome and user, tune the gate threshold on the eval set, and compare answer quality of qwen vs Claude Haiku with Ragas.
 - **7: Integration tests** with Testcontainers, including "an HR employee can never retrieve finance clearance-2 chunks" for every search mode.
 - **9: Live demo** on GCP: Cloud Run, Cloud SQL with pgvector, Artifact Registry, Secret Manager, all in Terraform, with demo users per role and a budget alert.
 - **Stretch:** document versioning and re-indexing, per-section clearance (see `company-handbook-mixed.pdf`), and Presidio for NER-based PII detection.

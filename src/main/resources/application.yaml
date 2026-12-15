@@ -36,6 +36,22 @@ management:
   endpoint:
     health:
       show-details: always
+  tracing:
+    sampling:
+      probability: 1.0
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: http://localhost:4318/v1/traces
+  otlp:
+    metrics:
+      export:
+        enabled: false
+  logging:
+    export:
+      otlp:
+        enabled: false
 
 logging:
   structured:
@@ -54,4 +70,4 @@ rag:
     secret: ${RAG_JWT_SECRET}
   ask:
     # Top rerank score below this -> "not found" without an LLM call. Relevant ~ +1, unrelated < -7.
-    min-score: -3.0
+    min-score: -4.5

@@ -18,13 +18,14 @@ public class RerankConfig {
     // rag.rerank.enabled=true -> call the TEI cross-encoder (fails open to RRF order)
     @Bean
     @ConditionalOnProperty(name = "rag.rerank.enabled", havingValue = "true")
-    Reranker teiReranker(@Value("${rag.rerank.base-url}") String baseUrl,
+    Reranker teiReranker(RestClient.Builder builder,   // Spring's builder: already instrumented for tracing
+                         @Value("${rag.rerank.base-url}") String baseUrl,
                          @Value("${rag.rerank.connect-timeout}") Duration connectTimeout,
                          @Value("${rag.rerank.read-timeout}") Duration readTimeout) {
         var factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(connectTimeout);
         factory.setReadTimeout(readTimeout);
-        RestClient client = RestClient.builder()
+        RestClient client = builder
                 .baseUrl(baseUrl)
                 .requestFactory(factory)
                 .build();
