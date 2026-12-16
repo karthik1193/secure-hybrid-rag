@@ -3,6 +3,7 @@ package com.ai.secure_hybrid_rag;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledIfEnvironmentVariable;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -14,7 +15,11 @@ import org.springframework.context.annotation.Import;
  * (Ollama qwen2.5:3b by default; docker compose up -d ollama must be running).
  * Shows the ChatClient chain we use for /api/ask: prompt -> user -> call -> content.
  */
-@SpringBootTest
+// Needs a real Ollama; GitHub Actions sets CI=true, so this is skipped there and still runs locally.
+@DisabledIfEnvironmentVariable(named = "CI", matches = "true")
+@SpringBootTest(properties = {
+        "rag.jwt.secret=" + TestTokens.SECRET,          // CI has no .env
+        "management.tracing.export.enabled=false"})     // no Jaeger on CI
 @Import(TestcontainersConfiguration.class)
 class ChatExplorationTest {
 
