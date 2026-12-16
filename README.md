@@ -24,7 +24,7 @@ This project is a production-shaped answer to both, built phase by phase.
 | 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
 | 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | ✅ Done |
 | 6 | Grounded answers with citations (Spring AI `ChatClient`), retrieval gate, input/output guardrails, OpenTelemetry tracing | ✅ Done (Langfuse export next) |
-| 7 | Testcontainers integration tests, including access-leak tests | 📋 Planned |
+| 7 | Testcontainers integration tests, including access-leak tests (54 tests) | ✅ Done |
 | 8 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
 
 > **Access control is enforced by Postgres:** every search runs as the `rag_app` role with the caller's JWT claims, and a row-level security policy hides chunks outside their departments or above their clearance. See the [before/after example](#why-access-control-matters). Every search is recorded in an append-style audit table (who, when, mode, chunk ids).
@@ -406,9 +406,34 @@ scripts/                           Dev tools: mint_token.py (local JWTs, dev onl
 ## Testing
 
 ```bash
-./mvnw test
+./mvnw test   # needs Docker: Testcontainers starts a throwaway pgvector Postgres
 ```
 
+The integration tests run the whole app on a random port against a real Postgres with every Flyway migration (including the RLS policy). The embedding and chat models are replaced by fakes, so no Ollama or API key is needed, and the fake chat model records every prompt it receives. Before each test, [`rls-test-data.sql`](src/test/resources/rls-test-data.sql) loads 5 chunks. Each one has a unique marker word, so a test can name exactly which chunk leaked:
+
+| Chunk | Department | Clearance |
+|---|---|---|
+| A | finance | 0 (public) |
+| B | hr | 1 |
+| C | hr | 2 |
+| D | finance | 3 |
+| E | engineering | 1 |
+
+**Access matrix.** Each user must see *exactly* these chunks, no more and no fewer, in every search mode (vector, keyword, hybrid, hybrid + rerank) and in the prompt sent to the LLM by `/api/ask`:
+
+| User (departments / clearance) | Sees |
+|---|---|
+| alice (hr / 1) | A, B |
+| HR manager (hr / 2) | A, B, C |
+| finance analyst (finance / 1) | A |
+| engineer (engineering / 1) | A, E |
+| CEO (all / 3) | A, B, C, D, E |
+| no claims | A |
+
+- `RlsLeakTest`: the matrix above × 4 search modes. Also checks that `rag_app` with no claims sees only public rows (default deny), that one user's claims never carry over to the next request on the same pooled connection, and that `rag_app` cannot read the audit table or update chunks.
+- `SecurityTest`: health is open; no token, a malformed token, the wrong signing key, an expired token and `alg: none` all get 401. Out-of-range clearance (9) is clamped to public. Bad input returns 400, not 403. The audit row records the right user, mode and chunk ids.
+- `AskLeakTest`: the LLM prompt contains only the user's allowed chunks. Only cited chunks are returned. An uncited answer or an out-of-range citation such as `[9]` becomes "not found". A prompt-injection question gets 400, the model is never called, and the attempt is audited as `ask-blocked`.
+- `PiiIngestionTest`: ingests the fictional HR records PDF end to end and checks that no SSN, email or phone number is stored in its original form.
 - `RegexPiiRedactorTest`: each PII type, several phone formats, repeated matches, null/blank input, and normal text left untouched.
 - `RrfFusionTest`: chunk found by both lists ranks first with the exact RRF score, empty-list cases, limits, and the fused score replacing the original.
 - `EmbeddingExplorationTest`: 768-dim vectors, similar texts closer than unrelated ones (needs Ollama running).
@@ -421,7 +446,7 @@ scripts/                           Dev tools: mint_token.py (local JWTs, dev onl
 - **4b: Evaluation (done; next: OR-style keyword query, candidate pool and chunk size experiments).** A labelled question set (paraphrase, exact-term and mixed questions) with known relevant chunks. Compare recall@5 and MRR for vector, keyword, hybrid and hybrid + rerank, plus candidate pool size and chunk size.
 - **5: Access control (done).** JWT resource server with a dev token script, V6 `rag_app` role + RLS policy, claims passed to Postgres per request, `hnsw.iterative_scan` so RLS never silently shortens results, and a V7 retrieval audit log. Next for this area: swap the HS256 dev setup for Keycloak (RS256) in the GCP demo.
 - **6: Answers (done).** `POST /api/ask` with Spring AI `ChatClient` (local `qwen2.5:3b`, Claude switchable), numbered citations returning only cited chunks, a reranker-score gate for "not found", input and output guardrails, audit modes, and OpenTelemetry traces in Jaeger. Next for this area: export traces to Langfuse (tokens and cost per step), tag traces with outcome and user, tune the gate threshold on the eval set, and compare answer quality of qwen vs Claude Haiku with Ragas.
-- **7: Integration tests** with Testcontainers, including "an HR employee can never retrieve finance clearance-2 chunks" for every search mode.
+- **7: Integration tests (done).** Testcontainers tests with fake models: an access matrix of 6 users × 4 search modes plus the `/api/ask` prompt, default deny, no claim carry-over on pooled connections, JWT attack cases, guardrails, audit rows, and PII redaction end to end. Next for this area: a property-style test with random departments and clearances, and running the suite in CI.
 - **9: Live demo** on GCP: Cloud Run, Cloud SQL with pgvector, Artifact Registry, Secret Manager, all in Terraform, with demo users per role and a budget alert.
 - **Stretch:** document versioning and re-indexing, per-section clearance (see `company-handbook-mixed.pdf`), and Presidio for NER-based PII detection.
 
