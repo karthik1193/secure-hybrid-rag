@@ -1,5 +1,7 @@
 # Secure Hybrid RAG
 
+[![CI](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/ci.yml)
+
 **Enterprise document Q&A with hybrid retrieval, cross-encoder reranking, PII redaction, role-based access control enforced in the database, and grounded LLM answers with citations (in progress).**
 
 Built with Java 21, Spring Boot 4, Spring AI, PostgreSQL + pgvector, and local models via Ollama and Hugging Face TEI.
