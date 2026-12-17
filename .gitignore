@@ -41,3 +41,7 @@ build/
 ### Python eval ###
 .venv/
 __pycache__/
+
+.terraform/
+*.tfstate
+*.tfstate.*
