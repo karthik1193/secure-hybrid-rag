@@ -1,0 +1,28 @@
+# Keep the build context small and secret-free: only what the Dockerfile needs is sent to Docker.
+
+# Secrets: never in an image
+.env
+*.env
+
+# Build output and IDE files
+target/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.factorypath
+.DS_Store
+
+# Not needed to build the app
+.git/
+.github/
+terraform/
+eval/
+scripts/
+samples/
+.venv/
+wrapper/
+HELP.md
+README.md
+compose.yaml
