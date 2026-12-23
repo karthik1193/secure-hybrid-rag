@@ -22,7 +22,14 @@ spring:
           temperature: 0.1
     model:
       chat: ollama
-      embedding: ollama
+      embedding: ollama          # Ollama's switch
+      embedding.text: ollama     # Google GenAI's switch (separate key); anything but google-genai keeps it off
+    google:
+      genai:
+        embedding:
+          # Its connection bean is always created and fails without a key or project id.
+          # Placeholder keeps local/CI startup working; nothing calls Google unless the gcp profile selects it.
+          api-key: ${GEMINI_API_KEY:not-configured}
     anthropic:
       api-key: ${ANTHROPIC_API_KEY:}   # empty default: no key needed while chat=ollama
       chat:
@@ -66,6 +73,10 @@ rag:
     base-url: http://localhost:8081
     connect-timeout: 2s
     read-timeout: 5s
+  embedding:
+    # nomic-embed-text was trained with these task prefixes (gcp profile clears them for Gemini).
+    document-prefix: "search_document: "
+    query-prefix: "search_query: "
   jwt:
     secret: ${RAG_JWT_SECRET}
   ask:

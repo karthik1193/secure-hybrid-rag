@@ -7,6 +7,7 @@ import com.ai.secure_hybrid_rag.security.UserAccess;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -26,10 +27,14 @@ public class SearchService {
     private final Reranker reranker;
     private final TransactionTemplate tx;
     private final ObservationRegistry observationRegistry;
+    // Model-specific: nomic wants "search_query: ", Gemini wants nothing. Set per profile.
+    private final String queryPrefix;
 
     public SearchService(EmbeddingModel embeddingModel, JdbcTemplate jdbcTemplate,
-                         Reranker reranker, TransactionTemplate tx, ObservationRegistry observationRegistry) {
+                         Reranker reranker, TransactionTemplate tx, ObservationRegistry observationRegistry,
+                         @Value("${rag.embedding.query-prefix:}") String queryPrefix) {
         this.embeddingModel =  embeddingModel;
+        this.queryPrefix = queryPrefix;
         this.jdbcTemplate = jdbcTemplate;
         this.reranker = reranker;
         this.tx = tx;
@@ -37,7 +42,7 @@ public class SearchService {
     }
 
     public List<RetrievedChunk> search(String query, int k, UserAccess user) {
-        float[] queryVector = embeddingModel.embed("search_query: " +query);   // which nomic prefix for questions?
+        float[] queryVector = embeddingModel.embed(queryPrefix + query);
         String vec = toPgVector(queryVector);
 
         String sql = """
