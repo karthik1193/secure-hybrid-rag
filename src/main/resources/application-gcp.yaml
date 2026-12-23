@@ -1,0 +1,20 @@
+spring:
+  docker:
+    compose:
+      enabled: false
+  datasource:
+    url: jdbc:postgresql:///rag?cloudSqlInstance=secure-hybrid-rag:us-central1:rag-pg&socketFactory=com.google.cloud.sql.postgres.SocketFactory
+    username: rag_owner
+    password: ${DB_PASSWORD}
+
+server:
+  port: ${PORT:8080}
+
+rag:
+  rerank:
+    enabled: false
+
+management:
+  tracing:
+    export:
+      enabled: false              # no Jaeger in GCP yet (Cloud Trace comes later)

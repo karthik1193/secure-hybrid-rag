@@ -141,6 +141,11 @@
 			<groupId>net.ttddyy.observation</groupId>
 			<artifactId>datasource-micrometer-spring-boot</artifactId>
 		</dependency>
+		<dependency>
+			<groupId>com.google.cloud.sql</groupId>
+			<artifactId>postgres-socket-factory</artifactId>
+			<version>1.31.3</version>
+		</dependency>
 	</dependencies>
 	<dependencyManagement>
 		<dependencies>
