@@ -6,6 +6,22 @@ spring:
     url: jdbc:postgresql:///rag?cloudSqlInstance=secure-hybrid-rag:us-central1:rag-pg&socketFactory=com.google.cloud.sql.postgres.SocketFactory
     username: rag_owner
     password: ${DB_PASSWORD}
+  ai:
+    model:
+      chat: google-genai
+      embedding: none            # turns Ollama embeddings off
+      embedding.text: google-genai
+    google:
+      genai:
+        api-key: ${GEMINI_API_KEY}             # chat connection
+        chat:
+          model: ${GEMINI_CHAT_MODEL:gemini-2.5-flash}
+          temperature: 0.1
+        embedding:
+          api-key: ${GEMINI_API_KEY}           # embedding connection (separate key in Spring AI)
+          text:
+            model: gemini-embedding-001
+            dimensions: 768                    # must match the vector(768) column
 
 server:
   port: ${PORT:8080}
@@ -13,8 +29,16 @@ server:
 rag:
   rerank:
     enabled: false
+  embedding:
+    document-prefix: ""          # Gemini uses task types, not text prefixes
+    query-prefix: ""
 
 management:
+  endpoint:
+    health:
+      show-details: never        # public URL: report only UP/DOWN, no infra details
   tracing:
     export:
       enabled: false              # no Jaeger in GCP yet (Cloud Trace comes later)
+
+show-details: never

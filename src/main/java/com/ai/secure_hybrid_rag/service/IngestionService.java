@@ -7,6 +7,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.reader.pdf.PagePdfDocumentReader;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -31,12 +32,16 @@ public class IngestionService {
 	private final TokenTextSplitter splitter = TokenTextSplitter.builder().withChunkSize(500).build();
 	private final PiiRedactor piiRedactor;
 	private final EmbeddingModel embeddingModel;
+	// Model-specific: nomic wants "search_document: ", Gemini wants nothing. Set per profile.
+	private final String documentPrefix;
 
-	public IngestionService(DocumentRepository documentRepository, ChunkRepository chunkRepository, PiiRedactor piiRedactor, EmbeddingModel embeddingModel) {
+	public IngestionService(DocumentRepository documentRepository, ChunkRepository chunkRepository, PiiRedactor piiRedactor,
+			EmbeddingModel embeddingModel, @Value("${rag.embedding.document-prefix:}") String documentPrefix) {
 		this.documentRepository = documentRepository;
 		this.chunkRepository = chunkRepository;
 		this.piiRedactor = piiRedactor;
 		this.embeddingModel = embeddingModel;
+		this.documentPrefix = documentPrefix;
 	}
 
 	@Transactional
@@ -61,7 +66,7 @@ public class IngestionService {
 		}
 
 		List<String> textsToEmbed = chunks.stream()
-				.map(chunk -> "search_document: " + chunk.getText())
+				.map(chunk -> documentPrefix + chunk.getText())
 				.toList();
 		long embedStart = System.nanoTime();
 		List<float[]> vectors =  embeddingModel.embed(textsToEmbed);
