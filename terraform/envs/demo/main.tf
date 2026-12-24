@@ -10,6 +10,8 @@ resource "google_project_service" "apis" {
     "iam.googleapis.com",              # IAM: service accounts and roles
     "iamcredentials.googleapis.com",   # short-lived tokens (GitHub Actions via Workload Identity)
     "sts.googleapis.com",              # Security Token Service: swaps GitHub's OIDC token for a Google token (WIF)
+    "cloudresourcemanager.googleapis.com", # project IAM + metadata reads (needed by service-account callers, e.g. CI)
+    "serviceusage.googleapis.com",         # enable/list APIs (google_project_service itself)
   ])
   service            = each.value
   disable_on_destroy = false
