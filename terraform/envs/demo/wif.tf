@@ -46,6 +46,13 @@ resource "google_cloud_run_v2_service_iam_member" "deployer_deploy" {
   member   = local.deployer_member
 }
 
+# the canary "watch" step reads the new revision's request logs to count 5xx responses
+resource "google_project_iam_member" "deployer_logs" {
+  project = var.project_id
+  role    = "roles/logging.viewer"
+  member  = local.deployer_member
+}
+
 # deploying a service that runs AS rag-runtime requires permission to "act as" it
 resource "google_service_account_iam_member" "deployer_acts_as_runtime" {
   service_account_id = google_service_account.runtime.name

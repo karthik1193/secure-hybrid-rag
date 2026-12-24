@@ -69,6 +69,7 @@ resource "google_cloud_run_v2_service" "app" {
       template[0].containers[0].image,
       client,
       client_version,
+      traffic, # canary rollouts (deploy.yml) split traffic between revisions; Terraform must not reset it
     ]
   }
   depends_on = [
