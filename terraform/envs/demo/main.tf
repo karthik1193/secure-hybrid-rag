@@ -9,6 +9,7 @@ resource "google_project_service" "apis" {
     "secretmanager.googleapis.com",    # Secret Manager: JWT secret, Gemini key, DB password
     "iam.googleapis.com",              # IAM: service accounts and roles
     "iamcredentials.googleapis.com",   # short-lived tokens (GitHub Actions via Workload Identity)
+    "sts.googleapis.com",              # Security Token Service: swaps GitHub's OIDC token for a Google token (WIF)
   ])
   service            = each.value
   disable_on_destroy = false
@@ -21,6 +22,9 @@ resource "google_artifact_registry_repository" "app" {
   format        = "DOCKER"
   description   = "Container images for the secure-hybrid-rag app"
   depends_on    = [google_project_service.apis]
+  docker_config {
+    immutable_tags = true # a pushed tag can never be overwritten
+  }
 }
 
 # Cloud Run runs the app

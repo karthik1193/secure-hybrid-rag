@@ -1,0 +1,64 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:            # "Run workflow" button for manual redeploys
+
+permissions:
+  contents: read
+  id-token: write             # lets the job request GitHub's OIDC token (exchanged via WIF)
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: false     # never kill a deploy halfway; queue the next one
+
+env:
+  REGION: us-central1
+  SERVICE: secure-hybrid-rag
+  REPO: us-central1-docker.pkg.dev/secure-hybrid-rag/secure-hybrid-rag/app
+  WIF_PROVIDER: projects/411939627747/locations/global/workloadIdentityPools/github/providers/github-oidc
+  DEPLOYER_SA: github-deployer@secure-hybrid-rag.iam.gserviceaccount.com
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21', cache: maven }
+      - run: ./mvnw -B test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: demo            # shows deployments on GitHub; can add approval rules later
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (WIF, no keys)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push image
+        run: |
+          IMAGE=$REPO:${GITHUB_SHA::7}          # same short-SHA tag format you used by hand
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+          docker build -t $IMAGE .
+          docker push $IMAGE
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV    # pass to later steps
+
+      - name: Deploy to Cloud Run
+        # Only the image changes; env vars, secrets, probe and scaling from Terraform stay as they are.
+        run: gcloud run deploy $SERVICE --image $IMAGE --region $REGION --quiet
+
+      - name: Smoke test
+        run: |
+          URL=$(gcloud run services describe $SERVICE --region $REGION --format 'value(status.url)')
+          curl -fsS --retry 5 --retry-delay 10 $URL/actuator/health
