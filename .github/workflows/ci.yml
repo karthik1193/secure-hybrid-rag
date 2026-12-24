@@ -1,9 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  pull_request:               # main is tested by deploy.yml before it ships
 
 permissions:
   contents: read
