@@ -3,13 +3,13 @@
 #    because that can break anything else using it.
 resource "google_project_service" "apis" {
   for_each = toset([
-    "run.googleapis.com",              # Cloud Run: runs the app container
-    "artifactregistry.googleapis.com", # Artifact Registry: private Docker images
-    "sqladmin.googleapis.com",         # Cloud SQL Admin: create/manage Postgres
-    "secretmanager.googleapis.com",    # Secret Manager: JWT secret, Gemini key, DB password
-    "iam.googleapis.com",              # IAM: service accounts and roles
-    "iamcredentials.googleapis.com",   # short-lived tokens (GitHub Actions via Workload Identity)
-    "sts.googleapis.com",              # Security Token Service: swaps GitHub's OIDC token for a Google token (WIF)
+    "run.googleapis.com",                  # Cloud Run: runs the app container
+    "artifactregistry.googleapis.com",     # Artifact Registry: private Docker images
+    "sqladmin.googleapis.com",             # Cloud SQL Admin: create/manage Postgres
+    "secretmanager.googleapis.com",        # Secret Manager: JWT secret, Gemini key, DB password
+    "iam.googleapis.com",                  # IAM: service accounts and roles
+    "iamcredentials.googleapis.com",       # short-lived tokens (GitHub Actions via Workload Identity)
+    "sts.googleapis.com",                  # Security Token Service: swaps GitHub's OIDC token for a Google token (WIF)
     "cloudresourcemanager.googleapis.com", # project IAM + metadata reads (needed by service-account callers, e.g. CI)
     "serviceusage.googleapis.com",         # enable/list APIs (google_project_service itself)
   ])
