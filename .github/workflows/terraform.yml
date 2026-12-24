@@ -1,0 +1,78 @@
+name: Terraform
+
+# Infra changes go through review: plan on PRs (read-only identity), apply on main (main-only identity).
+on:
+  pull_request:
+    paths: ['terraform/envs/demo/**']
+  push:
+    branches: [main]
+    paths: ['terraform/envs/demo/**']
+
+permissions:
+  contents: read
+  id-token: write              # GitHub OIDC token for Workload Identity Federation
+
+concurrency:
+  group: terraform-demo        # one plan/apply at a time (shared state)
+  cancel-in-progress: false
+
+env:
+  WIF_PROVIDER: projects/411939627747/locations/global/workloadIdentityPools/github/providers/github-oidc
+  TF_DIR: terraform/envs/demo
+  TF_VERSION: 1.17.3           # same as local `terraform version`
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: tf-plan@secure-hybrid-rag.iam.gserviceaccount.com      # read-only
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Current image (Terraform ignores it, but the variable is required)
+        run: echo "TF_VAR_app_image=$(gcloud run services describe secure-hybrid-rag --region us-central1 --format 'value(spec.template.spec.containers[0].image)')" >> $GITHUB_ENV
+      - name: fmt / init / validate / plan
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash            # enables pipefail: a failed plan must fail the job, not hide behind tee
+        run: |
+          terraform fmt -check -recursive
+          terraform init -input=false
+          terraform validate
+          terraform plan -input=false -no-color -lock-timeout=5m | tee plan.txt
+      - name: Show plan on the run page
+        if: always()
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          { echo '### Terraform plan'; echo '```'; tail -c 60000 plan.txt 2>/dev/null || echo "no plan (see logs)"; echo '```'; } >> $GITHUB_STEP_SUMMARY
+
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: terraform-demo   # optional: add a required reviewer in Settings -> Environments
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: tf-apply@secure-hybrid-rag.iam.gserviceaccount.com    # only usable from refs/heads/main
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Current image (Terraform ignores it, but the variable is required)
+        run: echo "TF_VAR_app_image=$(gcloud run services describe secure-hybrid-rag --region us-central1 --format 'value(spec.template.spec.containers[0].image)')" >> $GITHUB_ENV
+      - name: init / apply
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false
+          terraform apply -input=false -auto-approve -lock-timeout=5m
