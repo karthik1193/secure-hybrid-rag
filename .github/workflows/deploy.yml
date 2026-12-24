@@ -3,6 +3,9 @@ name: Deploy
 on:
   push:
     branches: [main]
+    paths-ignore:               # infra-only or docs-only merges don't need a new image
+      - 'terraform/**'
+      - '**.md'
   workflow_dispatch:            # "Run workflow" button for manual redeploys
 
 permissions:
@@ -54,11 +57,56 @@ jobs:
           docker push $IMAGE
           echo "IMAGE=$IMAGE" >> $GITHUB_ENV    # pass to later steps
 
-      - name: Deploy to Cloud Run
-        # Only the image changes; env vars, secrets, probe and scaling from Terraform stay as they are.
-        run: gcloud run deploy $SERVICE --image $IMAGE --region $REGION --quiet
+      - name: Remember current revision (rollback target)
+        run: |
+          PREV=$(gcloud run services describe $SERVICE --region $REGION --format json \
+            | jq -r '[.status.traffic[] | select(.percent == 100)][0].revisionName')
+          echo "Rollback target: $PREV"
+          echo "PREV=$PREV" >> $GITHUB_ENV
 
-      - name: Smoke test
+      - name: Deploy new revision with NO traffic
+        # Only the image changes; env vars, secrets, probe and scaling from Terraform stay as they are.
+        run: |
+          TAG=c-${GITHUB_SHA::7}                      # revision tag names must start with a letter
+          gcloud run deploy $SERVICE --image $IMAGE --region $REGION --quiet --no-traffic --tag $TAG
+          NEW=$(gcloud run services describe $SERVICE --region $REGION --format json \
+            | jq -r --arg t "$TAG" '.status.traffic[] | select(.tag == $t) | .revisionName')
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          echo "NEW=$NEW" >> $GITHUB_ENV
+
+      - name: Smoke test the canary's private tag URL (0% of users)
+        run: |
+          URL=$(gcloud run services describe $SERVICE --region $REGION --format json \
+            | jq -r --arg t "$TAG" '.status.traffic[] | select(.tag == $t) | .url')
+          curl -fsS --retry 5 --retry-delay 10 $URL/actuator/health
+
+      - name: Canary - send 10% of traffic to the new revision
+        run: gcloud run services update-traffic $SERVICE --region $REGION --to-tags $TAG=10
+
+      - name: Watch canary (2 min, fail on any 5xx from the new revision)
+        run: |
+          URL=$(gcloud run services describe $SERVICE --region $REGION --format 'value(status.url)')
+          SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for i in $(seq 1 24); do                    # light synthetic traffic: ~10% lands on the canary
+            curl -fsS -o /dev/null $URL/actuator/health
+            sleep 5
+          done
+          ERRORS=$(gcloud logging read \
+            "resource.type=\"cloud_run_revision\" AND resource.labels.revision_name=\"$NEW\" AND httpRequest.status>=500 AND timestamp>=\"$SINCE\"" \
+            --limit 50 --format 'value(httpRequest.status)' | wc -l)
+          echo "5xx responses from $NEW: $ERRORS"
+          test "$ERRORS" -eq 0
+
+      - name: Promote to 100%
+        run: gcloud run services update-traffic $SERVICE --region $REGION --to-latest
+
+      - name: Smoke test after promotion
         run: |
           URL=$(gcloud run services describe $SERVICE --region $REGION --format 'value(status.url)')
           curl -fsS --retry 5 --retry-delay 10 $URL/actuator/health
+
+      - name: Roll back to the previous revision
+        if: failure() && env.PREV != ''           # any failed step above, once we know the target
+        run: |
+          echo "Rolling back to $PREV"
+          gcloud run services update-traffic $SERVICE --region $REGION --to-revisions $PREV=100
