@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Secure Hybrid RAG: demo</title>
+<style>
+  :root { --fg:#1d2433; --muted:#5b6475; --line:#dfe3ea; --bg:#f6f7f9; --card:#fff; --accent:#2f5bea; --ok:#1f7a4d; --warn:#a15c00; --err:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:980px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:14px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  label { font-weight:600; }
+  select, input[type=text] { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  input[type=text] { flex:1; min-width:240px; }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:#fff; color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  .chip { border:1px solid var(--line); background:#fff; color:var(--fg); padding:4px 10px; border-radius:999px; font-size:13px; }
+  .muted { color:var(--muted); font-size:13px; }
+  .claims { font-family:ui-monospace,Menlo,monospace; font-size:12.5px; color:var(--muted); }
+  .answer { white-space:pre-wrap; font-size:16px; margin:6px 0 10px; }
+  .sources li { margin:2px 0; }
+  .status { font-size:13px; min-height:20px; }
+  .status.err { color:var(--err); } .status.warn { color:var(--warn); } .status.ok { color:var(--ok); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }
+  .grid .card { margin:0; }
+  .grid h3 { margin:0; font-size:15px; }
+  footer { color:var(--muted); font-size:13px; margin-top:24px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Secure Hybrid RAG</h1>
+  <p class="sub">Same question, different answers: what you can retrieve depends on who you are.
+    Access is enforced by Postgres row-level security from the JWT claims, before anything reaches the LLM.
+    All documents are fictional.</p>
+
+  <section class="card">
+    <div class="row">
+      <label for="persona">Persona</label>
+      <select id="persona"></select>
+      <span id="personaInfo" class="muted"></span>
+      <button id="loginBtn">Log in</button>
+    </div>
+    <div id="claims" class="claims" style="margin-top:8px">Not logged in.</div>
+  </section>
+
+  <section class="card">
+    <div class="row" id="examples" style="margin-bottom:10px">
+      <span class="muted">Try:</span>
+    </div>
+    <form id="askForm" class="row">
+      <input id="question" type="text" maxlength="1000" placeholder="Ask about the (fictional) company documents" autocomplete="off">
+      <button id="askBtn" type="submit">Ask</button>
+      <button id="compareBtn" type="button" class="secondary" title="Ask the same question as every persona">Compare personas</button>
+    </form>
+    <div id="status" class="status" style="margin-top:8px"></div>
+  </section>
+
+  <section id="result" class="card" hidden>
+    <div class="muted" id="resultWho"></div>
+    <div class="answer" id="answer"></div>
+    <ol class="sources muted" id="sources"></ol>
+  </section>
+
+  <section id="compare" hidden>
+    <div class="grid" id="compareGrid"></div>
+  </section>
+
+  <footer>
+    Demo tokens last 15 minutes and can search and ask, never upload. Requests are rate limited.
+    Source: <a href="https://github.com/karthik1193/secure-hybrid-rag">github.com/karthik1193/secure-hybrid-rag</a>
+  </footer>
+</main>
+
+<script>
+"use strict";
+// Every value from the server (LLM answers, document titles, persona text) is written with
+// textContent, never innerHTML: an answer or an uploaded title must not be able to inject HTML.
+
+const EXAMPLES = [
+  "How many PTO days do employees get?",
+  "What was the Juniper acquisition price?",
+  "What are the salary bands?",
+  "How do I restart the payment service?"
+];
+
+const $ = (id) => document.getElementById(id);
+let personas = {};
+const tokens = {};          // persona -> { token, exp }, kept in memory only (gone on reload)
+let current = null;         // persona currently logged in
+
+function setStatus(text, kind = "") {
+  $("status").textContent = text;
+  $("status").className = "status " + kind;
+}
+
+function claimsOf(token) {
+  const b64 = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+  return JSON.parse(atob(b64));
+}
+
+function describeError(res) {
+  switch (res.status) {
+    case 400: return ["The question was rejected (empty, too long, or blocked by the input guardrail).", "warn"];
+    case 401: return ["Session expired. Log in again.", "warn"];
+    case 403: return ["Not allowed with this token.", "err"];
+    case 429: return ["Too many requests. Retry in " + (res.headers.get("Retry-After") || "a few") + " s.", "warn"];
+    case 502: case 503: case 504:
+      return ["The demo is paused or starting up to save costs. Try again in a few minutes.", "warn"];
+    default:  return ["Something went wrong (HTTP " + res.status + ").", "err"];
+  }
+}
+
+async function loadPersonas() {
+  const res = await fetch("/api/demo/personas");
+  if (!res.ok) { setStatus(describeError(res)[0], "err"); return; }
+  personas = await res.json();
+  const sel = $("persona");
+  for (const [name, p] of Object.entries(personas)) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  showPersonaInfo();
+}
+
+function showPersonaInfo() {
+  const p = personas[$("persona").value];
+  $("personaInfo").textContent = p
+    ? p.description + " · " + (p.departments.join(", ") || "no department") + " · clearance " + p.clearance
+    : "";
+}
+
+/** Returns a valid token for the persona, logging in only when needed (login is rate limited). */
+async function tokenFor(name) {
+  const t = tokens[name];
+  if (t && t.exp * 1000 > Date.now() + 30000) return t.token;
+  const res = await fetch("/api/demo/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ persona: name })
+  });
+  if (!res.ok) throw res;
+  const body = await res.json();
+  tokens[name] = { token: body.token, exp: claimsOf(body.token).exp };
+  return body.token;
+}
+
+async function login() {
+  const name = $("persona").value;
+  try {
+    await tokenFor(name);
+    current = name;
+    const c = claimsOf(tokens[name].token);
+    $("claims").textContent =
+      "JWT claims → sub: " + c.sub +
+      " · departments: [" + (c.departments || []).join(", ") + "]" +
+      " · clearance: " + c.clearance +
+      " · expires: " + new Date(c.exp * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    setStatus("Logged in as " + name + ".", "ok");
+  } catch (res) {
+    const [msg, kind] = res instanceof Response ? describeError(res) : ["Network error.", "err"];
+    setStatus(msg, kind);
+  }
+}
+
+async function askAs(name, question) {
+  const token = await tokenFor(name);
+  const res = await fetch("/api/ask", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+    body: JSON.stringify({ question })
+  });
+  if (res.status === 401) delete tokens[name];
+  if (!res.ok) throw res;
+  return res.json();
+}
+
+function renderAnswer(container, body) {
+  const answer = document.createElement("div");
+  answer.className = "answer";
+  answer.textContent = body.answer;
+  container.appendChild(answer);
+  if (body.citations && body.citations.length) {
+    const ol = document.createElement("ol");
+    ol.className = "sources muted";
+    for (const c of body.citations) {
+      const li = document.createElement("li");
+      li.value = c.n;
+      li.textContent = c.title + ", chunk " + c.chunkIndex;
+      ol.appendChild(li);
+    }
+    container.appendChild(ol);
+  } else {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = "No sources: nothing this user may see answers the question.";
+    container.appendChild(none);
+  }
+}
+
+async function ask(e) {
+  e.preventDefault();
+  const q = $("question").value.trim();
+  if (!q) return;
+  if (!current) await login();
+  if (!current) return;
+  busy(true);
+  setStatus("Asking as " + current + "…");
+  $("compare").hidden = true;
+  try {
+    const body = await askAs(current, q);
+    const box = $("result");
+    box.replaceChildren();
+    const who = document.createElement("div");
+    who.className = "muted";
+    who.textContent = "Answer for " + current;
+    box.appendChild(who);
+    renderAnswer(box, body);
+    box.hidden = false;
+    setStatus("");
+  } catch (res) {
+    const [msg, kind] = res instanceof Response ? describeError(res) : ["Network error.", "err"];
+    setStatus(msg, kind);
+  } finally {
+    busy(false);
+  }
+}
+
+async function compare() {
+  const q = $("question").value.trim() || EXAMPLES[1];
+  $("question").value = q;
+  busy(true);
+  $("result").hidden = true;
+  const grid = $("compareGrid");
+  grid.replaceChildren();
+  $("compare").hidden = false;
+  setStatus("Asking the same question as every persona…");
+  for (const [name, p] of Object.entries(personas)) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const h = document.createElement("h3");
+    h.textContent = name;
+    const meta = document.createElement("div");
+    meta.className = "muted";
+    meta.textContent = (p.departments.join(", ") || "no department") + " · clearance " + p.clearance;
+    card.append(h, meta);
+    grid.appendChild(card);
+    try {
+      renderAnswer(card, await askAs(name, q));
+    } catch (res) {
+      const err = document.createElement("div");
+      err.className = "status err";
+      err.textContent = res instanceof Response ? describeError(res)[0] : "Network error.";
+      card.appendChild(err);
+    }
+  }
+  setStatus("");
+  busy(false);
+}
+
+function busy(on) {
+  for (const id of ["askBtn", "compareBtn", "loginBtn"]) $(id).disabled = on;
+}
+
+for (const q of EXAMPLES) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "chip";
+  b.textContent = q;
+  b.addEventListener("click", () => { $("question").value = q; $("question").focus(); });
+  $("examples").appendChild(b);
+}
+$("persona").addEventListener("change", () => { showPersonaInfo(); current = null; $("claims").textContent = "Not logged in."; });
+$("loginBtn").addEventListener("click", login);
+$("askForm").addEventListener("submit", ask);
+$("compareBtn").addEventListener("click", compare);
+loadPersonas();
+</script>
+</body>
+</html>
