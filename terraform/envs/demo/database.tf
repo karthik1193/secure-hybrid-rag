@@ -21,6 +21,11 @@ resource "google_sql_database_instance" "main" {
       ssl_mode     = "ENCRYPTED_ONLY"
     }
   }
+
+  lifecycle {
+    # Paused/resumed by hand with gcloud (--activation-policy NEVER/ALWAYS); don't let apply flip it back.
+    ignore_changes = [settings[0].activation_policy]
+  }
   depends_on = [google_project_service.apis]
 }
 

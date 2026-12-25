@@ -27,6 +27,17 @@ resource "google_artifact_registry_repository" "app" {
   docker_config {
     immutable_tags = true # a pushed tag can never be overwritten
   }
+  cleanup_policy_dry_run = false
+  cleanup_policies {
+    id     = "keep-last-5"
+    action = "KEEP"
+    most_recent_versions { keep_count = 5 }
+  }
+  cleanup_policies {
+    id     = "delete-old"
+    action = "DELETE"
+    condition { older_than = "604800s" }
+  }
 }
 
 # Cloud Run runs the app
@@ -42,3 +53,4 @@ resource "google_service_account" "deployer" {
   display_name = "GitHub Actions deploy pipeline"
   depends_on   = [google_project_service.apis]
 }
+
