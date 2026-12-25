@@ -3,6 +3,7 @@ package com.ai.secure_hybrid_rag.config;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -23,6 +24,9 @@ public class SecurityConfig {
         http
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/actuator/health").permitAll()
+                        // Uploading is an admin action: stored department/clearance tags drive RLS for everyone.
+                        // Spring maps the JWT "scope" claim to SCOPE_* authorities. Must come before /api/**.
+                        .requestMatchers(HttpMethod.POST, "/api/documents").hasAuthority("SCOPE_documents:write")
                         .requestMatchers("/api/**").authenticated()
                         .requestMatchers("/error").permitAll()
                         .anyRequest().denyAll())

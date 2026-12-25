@@ -31,6 +31,12 @@ final class TestTokens {
         return sign(SECRET, claims(sub, departments, clearance, Instant.now().plus(Duration.ofMinutes(10))));
     }
 
+    /** A valid token carrying OAuth2 scopes (space separated), e.g. "documents:write" for admin upload. */
+    static String withScope(String sub, List<String> departments, Integer clearance, String scope) {
+        JWTClaimsSet base = claims(sub, departments, clearance, Instant.now().plus(Duration.ofMinutes(10)));
+        return sign(SECRET, new JWTClaimsSet.Builder(base).claim("scope", scope).build());
+    }
+
     /** Same claims, signed with a key the app does not know. */
     static String signedWithWrongSecret(String sub, List<String> departments, Integer clearance) {
         return sign("a-completely-different-secret-0123456789-abcdefghij",
