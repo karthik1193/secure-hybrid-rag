@@ -79,6 +79,15 @@ rag:
     query-prefix: "search_query: "
   jwt:
     secret: ${RAG_JWT_SECRET}
+  demo:
+    # Public persona login (POST /api/demo/login). Set false when a real identity provider issues tokens.
+    enabled: true
+    token-ttl: 15m
+    personas:
+      alice: { description: "HR employee", departments: [hr], clearance: 1 }
+      bob:   { description: "HR manager", departments: [hr], clearance: 2 }
+      erin:  { description: "Engineer", departments: [engineering], clearance: 1 }
+      ceo:   { description: "Executive, all departments", departments: [hr, finance, engineering, qa], clearance: 3 }
   ask:
     # Top rerank score below this -> "not found" without an LLM call. Relevant ~ +1, unrelated < -7.
     min-score: -4.5

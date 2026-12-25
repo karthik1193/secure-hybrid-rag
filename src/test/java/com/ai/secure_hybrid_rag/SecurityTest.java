@@ -107,6 +107,32 @@ class SecurityTest extends AbstractIntegrationTest {
         assertThat(latestAuditChunkIds()).isEqualTo(Set.of(PUBLIC_Q3, HR_LEAVE));
     }
 
+    // --- upload is admin-only (scope documents:write); no real file is sent, so nothing is ingested ---
+
+    @Test
+    void uploadWithoutTokenIs401() {
+        assertThat(postJson("/api/documents", "{}", null).statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void uploadWithValidTokenButNoScopeIs403() {
+        // Authenticated (valid signature) but not authorized: even a CEO-level token needs the scope.
+        String ceo = TestTokens.valid("ceo", List.of("hr", "finance", "engineering", "qa"), 3);
+        assertThat(postJson("/api/documents", "{}", ceo).statusCode()).isEqualTo(403);
+    }
+
+    @Test
+    void uploadWithWriteScopePassesSecurity() {
+        // Gets past security; the request itself is invalid (no multipart file), so the app answers 4xx/5xx, not 401/403.
+        String admin = TestTokens.withScope("admin", List.of(), 0, "documents:write");
+        assertThat(postJson("/api/documents", "{}", admin).statusCode()).isNotIn(401, 403);
+    }
+
+    @Test
+    void writeScopeIsNotNeededForSearch() {
+        assertThat(get(SEARCH, TestTokens.valid("alice", List.of("hr"), 1)).statusCode()).isEqualTo(200);
+    }
+
     private static void assertBodyHasExactly(String body, Set<UUID> allowed) {
         for (UUID id : ALL) {
             if (allowed.contains(id)) {
