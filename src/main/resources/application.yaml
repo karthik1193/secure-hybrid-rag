@@ -79,6 +79,12 @@ rag:
     query-prefix: "search_query: "
   jwt:
     secret: ${RAG_JWT_SECRET}
+  rate-limit:
+    # Token buckets, per Cloud Run instance. 429 + Retry-After when empty.
+    enabled: true
+    ask-per-minute: 10        # per user (JWT sub)
+    ask-per-day-global: 200   # all users together: hard ceiling on LLM calls
+    login-per-minute: 5       # per client IP
   demo:
     # Public persona login (POST /api/demo/login). Set false when a real identity provider issues tokens.
     enabled: true
