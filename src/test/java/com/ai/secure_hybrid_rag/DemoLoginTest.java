@@ -65,4 +65,11 @@ class DemoLoginTest extends AbstractIntegrationTest {
         assertThat(r.statusCode()).isEqualTo(200);
         assertThat(r.body()).contains("alice", "ceo").doesNotContain("token");
     }
+
+    @Test
+    void demoPageIsPublic() {
+        HttpResponse<String> r = get("/", null);
+        assertThat(r.statusCode()).isEqualTo(200);
+        assertThat(r.body()).contains("Secure Hybrid RAG");
+    }
 }
