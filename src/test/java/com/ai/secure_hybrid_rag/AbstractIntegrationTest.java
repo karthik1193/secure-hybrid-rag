@@ -36,6 +36,8 @@ import static org.junit.jupiter.params.provider.Arguments.arguments;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "rag.jwt.secret=" + TestTokens.SECRET,
         "rag.rerank.enabled=false",
+        // Leak tests ask many times as the same users; RateLimitTest turns limits on in its own context.
+        "rag.rate-limit.enabled=false",
         "management.tracing.export.enabled=false",
         // One pooled connection: every request reuses it, so a session setting that leaked
         // from one user's request into the next would be caught by the tests.
