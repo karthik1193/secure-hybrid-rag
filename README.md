@@ -1,10 +1,19 @@
 # Secure Hybrid RAG
 
-[![CI](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/ci.yml)
+[![Deploy](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/deploy.yml/badge.svg)](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/deploy.yml)
+[![Terraform](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/terraform.yml/badge.svg)](https://github.com/karthik1193/secure-hybrid-rag/actions/workflows/terraform.yml)
 
-**Enterprise document Q&A with hybrid retrieval, cross-encoder reranking, PII redaction, role-based access control enforced in the database, and grounded LLM answers with citations (in progress).**
+**Enterprise document Q&A with hybrid retrieval, cross-encoder reranking, PII redaction, role-based access control enforced in the database, and grounded LLM answers with citations. Running live on Google Cloud, provisioned with Terraform and deployed by GitHub Actions with canary releases.**
 
-Built with Java 21, Spring Boot 4, Spring AI, PostgreSQL + pgvector, and local models via Ollama and Hugging Face TEI.
+### ▶ [Try the live demo](https://secure-hybrid-rag-411939627747.us-central1.run.app)
+
+Pick a persona (HR employee, HR manager, engineer, CEO), ask a question, or click **Compare personas** to ask the same question as everyone at once. No sign-up; demo tokens last 15 minutes.
+
+![Same question, four personas: only the CEO can retrieve the acquisition memo](docs/images/demo-compare-juniper.png)
+
+*Same question, four users. The acquisition memo is finance / executive-only, so Postgres row-level security removes it from everyone else's retrieval: the LLM never sees it, so it cannot leak it.*
+
+Built with Java 21, Spring Boot 4, Spring AI, PostgreSQL + pgvector, Gemini on GCP, and local models via Ollama and Hugging Face TEI for development.
 
 Most RAG demos answer *"can the model find the right paragraph?"*. Enterprise RAG has to answer two harder questions as well:
 
@@ -26,10 +35,82 @@ This project is a production-shaped answer to both, built phase by phase.
 | 4b | Retrieval evaluation in Python: recall@5 and MRR per search mode | ✅ Done |
 | 5 | JWT roles mapped to **Postgres row-level security**, retrieval audit log | ✅ Done |
 | 6 | Grounded answers with citations (Spring AI `ChatClient`), retrieval gate, input/output guardrails, OpenTelemetry tracing | ✅ Done (Langfuse export next) |
-| 7 | Testcontainers integration tests, including access-leak tests (54 tests) | ✅ Done |
-| 8 | Live demo on GCP (Cloud Run, Cloud SQL), provisioned with Terraform | 📋 Planned |
+| 7 | Testcontainers integration tests, including access-leak tests (96 tests today) | ✅ Done |
+| 8 | GitHub Actions CI, required status check on `main` | ✅ Done |
+| 9 | [Live demo on GCP](#live-demo-on-gcp): Terraform, Cloud Run, Cloud SQL, Workload Identity Federation, canary deploys, demo logins, rate limits, cost guards | ✅ Done |
 
 > **Access control is enforced by Postgres:** every search runs as the `rag_app` role with the caller's JWT claims, and a row-level security policy hides chunks outside their departments or above their clearance. See the [before/after example](#why-access-control-matters). Every search is recorded in an append-style audit table (who, when, mode, chunk ids).
+
+---
+
+## Live demo on GCP
+
+**URL:** <https://secure-hybrid-rag-411939627747.us-central1.run.app>
+
+### What to try
+
+| Question | alice (hr / 1) | bob (hr / 2) | erin (engineering / 1) | ceo (all / 3) |
+|---|---|---|---|---|
+| What was the Juniper acquisition price? | not found | not found | not found | $31 million [1] |
+| How long does a database failover take? | not found | not found | under 8 minutes [1] | under 8 minutes [1] |
+| How often are root database credentials rotated? | not found | not found | not found (engineering, but clearance 3 doc) | every 30 days [1] |
+| How many PTO days do employees get? | 22 days [1] | 22 days [1] | not found | 22 days [1] |
+
+![Engineering runbook: only the engineer and the CEO get an answer](docs/images/demo-compare-failover.png)
+
+### Deployment architecture
+
+```mermaid
+flowchart LR
+    U[Browser<br/>static index.html] -->|POST /api/demo/login| CR
+    U -->|Bearer JWT| CR
+    subgraph GCP["Google Cloud (us-central1)"]
+        CR[Cloud Run<br/>Spring Boot, scale 0..2<br/>JWT → rate limit → RLS → hybrid search → Gemini → guards]
+        CR -->|Cloud SQL connector<br/>IAM, no public IP rules| SQL[(Cloud SQL Postgres 16<br/>pgvector, RLS, audit)]
+        SM[Secret Manager<br/>db password, JWT secret,<br/>Gemini key] -.->|injected at start| CR
+        AR[Artifact Registry<br/>immutable tags] -.-> CR
+    end
+    CR -->|chat + embeddings| GEM[Gemini API]
+    subgraph CI["GitHub Actions"]
+        PR[PR: tests + terraform plan] --> MAIN[main: tests → build image → canary deploy]
+        MAIN -->|OIDC token| WIF[Workload Identity<br/>Federation]
+        TF[main: terraform apply] -->|OIDC token| WIF
+    end
+    WIF -->|short-lived creds| AR
+    WIF --> CR
+```
+
+### How it is built and shipped
+
+| Piece | How |
+|---|---|
+| **Infrastructure as code** | Everything in [`terraform/`](terraform/): a bootstrap stack for the remote state bucket (versioned, `prevent_destroy`), and `envs/demo` for APIs, Artifact Registry, service accounts, Cloud SQL, Secret Manager, IAM, Cloud Run and Workload Identity Federation. |
+| **No long-lived cloud keys** | GitHub Actions authenticates with **Workload Identity Federation**: GitHub's OIDC token is exchanged for short-lived Google credentials. The provider only accepts tokens from this repository; the Terraform-apply identity only from `refs/heads/main`. A fork cannot deploy. |
+| **Least-privilege identities** | `rag-runtime` (Cloud Run: read its 3 secrets, connect to Cloud SQL), `github-deployer` (push images, deploy this one service), `tf-plan` (read-only, for PRs), `tf-apply` (main only). |
+| **Terraform in CI** | [`terraform.yml`](.github/workflows/terraform.yml): `fmt` / `validate` / `plan` on every PR (plan shown in the job summary), `apply` on merge to `main`. No local applies. |
+| **Canary releases with automatic rollback** | [`deploy.yml`](.github/workflows/deploy.yml): tests → image tagged with the git SHA → new revision with **no traffic** and its own tagged URL → smoke test → **10 %** of traffic → 2-minute watch (health checks + 5xx count from Cloud Logging) → **100 %**. Any failure routes traffic back to the previous revision. |
+| **Two owners, no fights** | Terraform owns the shape of the service; the pipeline owns the image and the traffic split. `lifecycle.ignore_changes` keeps them apart, and also ignores the database's activation policy so a manual pause is never undone by an apply. |
+| **Schema migrations** | Flyway runs on startup against Cloud SQL. Changes follow expand → backfill → contract, so old and new revisions can run side by side during a canary. Cloud SQL has no superuser, so V8 grants the app user `SET ROLE rag_app` explicitly. |
+| **Secrets** | Generated or added outside Terraform files and chat, stored in Secret Manager, read by Cloud Run at instance start. Each environment has its own JWT secret. |
+
+### Demo-specific security
+
+| Control | Why |
+|---|---|
+| **Persona login** (`POST /api/demo/login`) | Visitors pick a persona **by name**; the server looks up its departments and clearance from config and signs a 15-minute token. Visitors can never choose their own claims. With a real identity provider this endpoint disappears (`rag.demo.enabled=false`). |
+| **Upload is admin-only** | `POST /api/documents` requires the `documents:write` scope (`SCOPE_documents:write`). Demo tokens never carry it: high clearance means "may read more", not "may change what others read". |
+| **Rate limits** (Bucket4j token buckets) | `/api/ask`: 10 per minute per user and 200 per day across all users (a hard ceiling on LLM calls, since demo identities are anonymous). Login: 5 per minute per client IP (last `X-Forwarded-For` entry, which Google appends). `429` + `Retry-After`. |
+| **XSS-safe UI** | The page writes LLM answers and document titles with `textContent`, never `innerHTML`; tokens live in memory only. |
+| **Cost guards** | Scale to zero, max 2 instances, Artifact Registry cleanup policy, $10 budget alert, documented pause/resume and teardown ([`docs/TEARDOWN.md`](docs/TEARDOWN.md)). |
+
+### Differences from local development
+
+| | Local | GCP demo |
+|---|---|---|
+| Chat model | `qwen2.5:3b` (Ollama) | `gemini-3.5-flash-lite` |
+| Embeddings | `nomic-embed-text` with task prefixes | `gemini-embedding-001`, 768 dims (same column, re-ingested) |
+| Reranker | TEI `bge-reranker-base` | off (RRF order); see [trade-offs](#known-trade-offs) |
+| Config | `application.yaml` | + `application-gcp.yaml` (profile `gcp`) |
 
 ---
 
@@ -117,6 +198,20 @@ flowchart LR
 | **Vendor-neutral tracing (OpenTelemetry)** | The app exports OTLP; locally to Jaeger, on GCP to Cloud Trace via a collector sidecar, optionally also to Langfuse. Spring AI's prompt/completion logging stays off, so traces hold timings and token counts, not document text. |
 | **Schema changes as Flyway migrations, expand → backfill → contract** | Example: the embedding column was added nullable (V3), every chunk was re-embedded, then `SET NOT NULL` (V4). |
 | **Structured JSON logs with ids, counts and timings, never content** | Logs are the most common accidental PII leak. Search and rerank logs record sizes and durations, never the query or chunk text. |
+| **Reading rights and admin rights are separate** | Clearance decides what a user may *read*; uploading (which sets department and clearance tags that drive RLS for everyone) needs the separate `documents:write` scope. Even the CEO persona cannot upload. |
+| **Rate limit after authentication** | The filter runs after JWT verification so it can key on the user, and before the controller so rejected requests never reach the database or the LLM. |
+| **Prefixes and models in config, not code** | nomic's `search_document:` / `search_query:` prefixes are model-specific, so they live in `rag.embedding.*` and are empty for Gemini. Switching models is a profile, not a code change. |
+
+### Known trade-offs
+
+| Trade-off | Why it is acceptable here, and the upgrade path |
+|---|---|
+| **HS256 shared secret + persona login** | Fine for a public demo where the same app signs and verifies. Production: an identity provider (Entra ID, Okta, Keycloak) signs RS256 tokens, the app only verifies via `issuer-uri` / JWKS, and the demo login is switched off. RLS and the audit log stay unchanged. |
+| **No reranker on GCP** | A CPU cross-encoder on Cloud Run would add seconds per question. Without it, retrieval is RRF order (recall@5 1.00, MRR 0.889 vs 0.907 with rerank, from the eval). The `Reranker` interface makes Vertex AI Ranking a drop-in. |
+| **The "not found" gate is tuned to reranker scores** | With the reranker off, RRF scores (~0.03) never fall below −4.5, so every question reaches Gemini and the prompt + output guard do the refusing. Fix: a mode-aware gate (vector distance when rerank is off). |
+| **More access can mean a shorter answer** | k is fixed at 5, so a manager's extra (less relevant) documents can push a useful chunk out of the context. A reranker or relevance cut-off fixes ordering; access control is not the problem. |
+| **Rate limits are per instance** | Buckets live in memory, so with 2 instances a user could get up to 2× the limit. Production: Redis-backed buckets or an API gateway. |
+| **Section-level clearance** | `company-handbook-mixed.pdf` declares per-section levels in the manifest, but the whole file is stored at its highest level (3). Safe by default; finer-grained ingestion is on the roadmap. |
 
 ---
 
@@ -124,11 +219,14 @@ flowchart LR
 
 - **Java 21**, **Spring Boot 4.2** (MVC), **Spring AI 2.1**
 - **PostgreSQL 16 + pgvector**: `vector(768)` with an HNSW index (cosine), plus a generated `tsvector` column with a GIN index
-- **Ollama** with `nomic-embed-text` (768-dim embeddings) and `qwen2.5:3b` (local chat model; Claude switchable by config)
+- **Ollama** with `nomic-embed-text` (768-dim embeddings) and `qwen2.5:3b` (local chat model); **Gemini** (`gemini-3.5-flash-lite`, `gemini-embedding-001`) on GCP, switched by Spring profile
 - **Hugging Face Text Embeddings Inference (TEI)** with `BAAI/bge-reranker-base` (optional cross-encoder)
 - **Flyway** migrations, **Hibernate** with `hibernate-vector`, Spring `RestClient`
 - **Docker Compose**, started automatically by `spring-boot-docker-compose`; **Testcontainers** for tests
 - ECS-format **structured JSON logging**; **OpenTelemetry** tracing (Micrometer bridge, OTLP) viewed in **Jaeger**
+- **Bucket4j** + **Caffeine** for rate limiting
+- **GCP:** Cloud Run, Cloud SQL (Postgres 16 + pgvector), Artifact Registry, Secret Manager, Cloud Logging, Workload Identity Federation
+- **Terraform** (GCS remote state) and **GitHub Actions** (CI, Terraform plan/apply, canary deploy)
 
 ---
 
@@ -158,12 +256,15 @@ printf 'RAG_JWT_SECRET=%s\n' "$(openssl rand -base64 48)" > .env
 python3 -m venv .venv && source .venv/bin/activate && pip install -r eval/requirements.txt
 set -a; source .env; set +a
 TOKEN=$(python scripts/mint_token.py --sub alice --departments hr --clearance 1)
+ADMIN=$(python scripts/mint_token.py --sub admin --scope documents:write)   # uploads need this scope
 ```
 
-**Ingest a document.** Every sample is fictional; [`samples/manifest.yaml`](samples/manifest.yaml) lists each file's department and clearance level.
+Or open **http://localhost:8080/** and use the demo page (persona login, no script needed).
+
+**Ingest a document** (or all of them: `RAG_TOKEN=$ADMIN python scripts/ingest_samples.py`). Every sample is fictional; [`samples/manifest.yaml`](samples/manifest.yaml) lists each file's department and clearance level.
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -F file=@samples/hr-leave-policy.pdf \
+curl -H "Authorization: Bearer $ADMIN" -F file=@samples/hr-leave-policy.pdf \
      -F title="HR Leave Policy" -F department=hr -F clearanceLevel=1 \
      http://localhost:8080/api/documents
 ```
@@ -222,9 +323,12 @@ The app exports every request as an OpenTelemetry trace (HTTP, security, embeddi
 | `POST` | `/api/documents` | Multipart upload: `file` (PDF), `title`, `department`, `clearanceLevel` (0–3). Returns `201` with the document id and chunk count. Returns `422` if the PDF has no extractable text. |
 | `GET` | `/api/search` | `q` (required, max 1000 chars), `k` (1–20, default 5), `mode` (`vector` \| `keyword` \| `hybrid`, default `vector`), `rerank` (hybrid only, default `true`; `false` returns the plain RRF order). Unknown modes return `400`. |
 | `POST` | `/api/ask` | JSON `{"question": "..."}` (max 1000 chars). Returns `{"answer", "citations": [{"n", "chunkId", "title", "chunkIndex"}]}` with only the cited chunks. Answers "I can't find that in the documents you have access to." when retrieval is weak or the answer is not grounded. Returns `400` for blank questions or obvious prompt-injection attempts. |
-| `GET` | `/actuator/health` | Health check with database details. No token needed. |
+| `GET` | `/actuator/health` | Health check (database details locally, status only on GCP). No token needed. |
+| `GET` | `/api/demo/personas` | Demo personas with description, departments and clearance. No token needed. |
+| `POST` | `/api/demo/login` | JSON `{"persona": "alice"}`. Returns `{"token", "expiresInSeconds": 900}`; `400` for unknown personas. Only when `rag.demo.enabled=true`. |
+| `GET` | `/` | The demo page (static `index.html`). |
 
-All `/api/**` endpoints require `Authorization: Bearer <JWT>`; without a valid token they return `401` with the reason in the `WWW-Authenticate` header. Token claims: `sub`, `departments` (list, e.g. `["hr"]`), `clearance` (0–3), `exp`.
+All other `/api/**` endpoints require `Authorization: Bearer <JWT>`; without a valid token they return `401` with the reason in the `WWW-Authenticate` header. Token claims: `sub`, `departments` (list, e.g. `["hr"]`), `clearance` (0–3), `exp`, and optionally `scope` (`documents:write` for uploads; `403` without it). `/api/ask` and the demo login return `429` with `Retry-After` when rate limited.
 
 Clearance levels: `0` public, `1` employee, `2` manager, `3` executive.
 
@@ -393,14 +497,20 @@ src/main/java/com/ai/secure_hybrid_rag/
 ├── service/      IngestionService (read → redact → split → embed → save), SearchService (vector, keyword, hybrid; each query runs as rag_app with the caller's claims), AskService (guards, gate, ChatClient, citations), AuditService
 ├── ask/          AskRequest, AskResponse, Citation
 ├── search/       RetrievedChunk, RrfFusion, Reranker, TeiReranker, PassThroughReranker
-├── config/       RerankConfig (TEI or pass-through), SecurityConfig (JWT resource server, HS256 decoder)
+├── config/       RerankConfig (TEI or pass-through), SecurityConfig (JWT resource server, HS256 decoder + encoder, upload scope)
+├── demo/         DemoProperties (personas), DemoLoginController (persona → 15-minute token)
+├── ratelimit/    RateLimitFilter (Bucket4j token buckets), RateLimitProperties
 ├── security/     UserAccess (JWT claims → departments + clearance)
 ├── guardrails/   PiiRedactor, RegexPiiRedactor, InputGuard, RegexInputGuard
 └── ingestion/    JPA entities and repositories
-src/main/resources/db/migration/   V1..V7 Flyway migrations (V5 = tsvector + GIN, V6 = rag_app role + RLS policy, V7 = retrieval_audit)
+src/main/resources/db/migration/   V1..V8 Flyway migrations (V5 = tsvector + GIN, V6 = rag_app role + RLS policy, V7 = retrieval_audit, V8 = SET ROLE grant for Cloud SQL)
+src/main/resources/static/         Demo page (index.html)
+terraform/                         bootstrap (state bucket) and envs/demo (all GCP resources)
+.github/workflows/                 ci.yml (PR tests), deploy.yml (canary deploy), terraform.yml (plan / apply)
+docs/                              TEARDOWN.md (costs, pause/resume, teardown), images/
 samples/                           Fictional company documents + manifest
 eval/                              Python retrieval eval: questions.yaml, evaluate.py, results/
-scripts/                           Dev tools: mint_token.py (local JWTs, dev only)
+scripts/                           Dev tools: mint_token.py (local JWTs, dev only), ingest_samples.py (upload the manifest)
 ```
 
 ---
@@ -433,7 +543,9 @@ The integration tests run the whole app on a random port against a real Postgres
 | no claims | A |
 
 - `RlsLeakTest`: the matrix above × 4 search modes. Also checks that `rag_app` with no claims sees only public rows (default deny), that one user's claims never carry over to the next request on the same pooled connection, and that `rag_app` cannot read the audit table or update chunks.
-- `SecurityTest`: health is open; no token, a malformed token, the wrong signing key, an expired token and `alg: none` all get 401. Out-of-range clearance (9) is clamped to public. Bad input returns 400, not 403. The audit row records the right user, mode and chunk ids.
+- `SecurityTest`: health is open; no token, a malformed token, the wrong signing key, an expired token and `alg: none` all get 401. Out-of-range clearance (9) is clamped to public. Bad input returns 400, not 403. The audit row records the right user, mode and chunk ids. Upload without a token is 401, with a valid CEO token but no `documents:write` scope 403.
+- `DemoLoginTest`: a demo token sees exactly its persona's chunks, the audit row says `demo-erin`, unknown personas and raw claims get 400, demo tokens cannot upload, the page and persona list are public.
+- `RateLimitTest` (own context with tiny limits): the 4th ask in a minute gets 429 with `Retry-After`, other users are unaffected, no token is still 401, search is not limited, the 3rd login from one IP gets 429.
 - `AskLeakTest`: the LLM prompt contains only the user's allowed chunks. Only cited chunks are returned. An uncited answer or an out-of-range citation such as `[9]` becomes "not found". A prompt-injection question gets 400, the model is never called, and the attempt is audited as `ask-blocked`.
 - `PiiIngestionTest`: ingests the fictional HR records PDF end to end and checks that no SSN, email or phone number is stored in its original form.
 - `RegexPiiRedactorTest`: each PII type, several phone formats, repeated matches, null/blank input, and normal text left untouched.
@@ -449,7 +561,8 @@ The integration tests run the whole app on a random port against a real Postgres
 - **5: Access control (done).** JWT resource server with a dev token script, V6 `rag_app` role + RLS policy, claims passed to Postgres per request, `hnsw.iterative_scan` so RLS never silently shortens results, and a V7 retrieval audit log. Next for this area: swap the HS256 dev setup for Keycloak (RS256) in the GCP demo.
 - **6: Answers (done).** `POST /api/ask` with Spring AI `ChatClient` (local `qwen2.5:3b`, Claude switchable), numbered citations returning only cited chunks, a reranker-score gate for "not found", input and output guardrails, audit modes, and OpenTelemetry traces in Jaeger. Next for this area: export traces to Langfuse (tokens and cost per step), tag traces with outcome and user, tune the gate threshold on the eval set, and compare answer quality of qwen vs Claude Haiku with Ragas.
 - **7: Integration tests (done).** Testcontainers tests with fake models: an access matrix of 6 users × 4 search modes plus the `/api/ask` prompt, default deny, no claim carry-over on pooled connections, JWT attack cases, guardrails, audit rows, and PII redaction end to end. Next for this area: a property-style test with random departments and clearances, and running the suite in CI.
-- **9: Live demo** on GCP: Cloud Run, Cloud SQL with pgvector, Artifact Registry, Secret Manager, all in Terraform, with demo users per role and a budget alert.
+- **8: CI (done).** GitHub Actions runs the full suite on every PR; `test` is a required check on `main`.
+- **9: Live demo (done).** Terraform-managed GCP project, Workload Identity Federation, canary deploys with automatic rollback, Terraform plan/apply in CI, persona login, upload scope, rate limits, cost guards. Next for this area: Vertex AI Ranking as a `Reranker`, a mode-aware "not found" gate, token-usage metrics per user, and an identity provider (RS256) instead of the demo login.
 - **Stretch:** document versioning and re-indexing, per-section clearance (see `company-handbook-mixed.pdf`), and Presidio for NER-based PII detection.
 
 ---
