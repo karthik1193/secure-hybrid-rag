@@ -21,6 +21,8 @@ resource "google_cloud_run_v2_service" "app" {
       image = var.app_image
       resources {
         limits = { cpu = "1", memory = "1Gi" }
+        # Extra CPU while the container starts (JVM + Spring + Flyway), then back to 1 vCPU. Shortens cold starts.
+        startup_cpu_boost = true
       }
 
       env {
